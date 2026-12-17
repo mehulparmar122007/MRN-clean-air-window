@@ -1,392 +1,360 @@
+"""DynamoDB-backed Clear Air Window planner Function URL handler."""
 
-"""Function URL Lambda that ranks grounds & practice windows with trust scoring."""
+import hashlib
+import json
+import logging
+import math
+import os
+import re
+import time
+from datetime import date, datetime, time as day_time, timedelta, timezone
+from decimal import Decimal
+from zoneinfo import ZoneInfo
 
-import json  
-import logging  # Records debugging information and calculation results.
-import math 
-from datetime import datetime, timedelta, timezone 
+from shared import (
+    compute_blended_bias_ratio, correct_pm25_for_hour, evaluate_trust,
+    geo_bucket, haversine_km, neighbor_geo_buckets, pm25_to_cpcb_aqi,
+    score_practice_window, sports_advisory,
+)
 
-from shared.geo import haversine_km  
-from shared.trust import evaluate_trust 
-
-
-# Configure the Lambda logger so messages appear in Amazon CloudWatch Logs.
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
+IST = ZoneInfo("Asia/Kolkata")
+UTC = timezone.utc
+MAX_GROUNDS = 5
+MAX_STATIONS = 100
+MAX_REQUESTS_PER_MINUTE = 30
 
 
-# Temporary configuration used until DynamoDB integration is implemented.
-MOCK_STATION_PM25 = 92.4  # Temporary real-world station PM2.5 measurement in µg/m³.
-MOCK_STATION_AGE_MINUTES = 20  # Temporary age of the station measurement.
-MOCK_STATION_ID = "MOCK-STATION-001"  # Temporary station identifier.
-MOCK_STATION_NAME = "Temporary Air Quality Station"  # Temporary station name.
+def _json_default(value):
+    if isinstance(value, Decimal):
+        return float(value)
+    raise TypeError(f"Cannot serialize {type(value).__name__}")
 
 
-def _log(label: str, data: dict) -> None:
-    """Write structured JSON logs for debugging and monitoring."""
-    logger.info("%s | %s", label, json.dumps(data, default=str))
+def _ddb_safe(value):
+    if isinstance(value, float):
+        return Decimal(str(value))
+    if isinstance(value, list):
+        return [_ddb_safe(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _ddb_safe(item) for key, item in value.items() if item is not None}
+    return value
 
 
-def _cors_response(status_code: int, payload: dict) -> dict:
-    """Create a Lambda Function URL response with CORS headers."""
-    return {
-        "statusCode": status_code,  
-        "headers": { 
-            "Content-Type": "application/json", 
-            "Access-Control-Allow-Origin": "*",  
-            "Access-Control-Allow-Methods": "POST,OPTIONS",  
-            "Access-Control-Allow-Headers": "Content-Type",  
-        },
-        "body": json.dumps(payload),  # Converts the response dictionary into JSON.
-    }
+def _response(status, payload):
+    return {"statusCode": status, "headers": {
+        "Content-Type": "application/json", "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "POST,OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type",
+    }, "body": json.dumps(payload, default=_json_default)}
 
 
-def _parse_request(event: dict) -> dict:
-    """Extract and validate the frontend request."""
-    body = event.get("body")  # Retrieves the request body.
+def _table(env_name, default):
+    import boto3
+    return boto3.resource("dynamodb").Table(os.environ.get(env_name, default))
+
+
+def _number(value, name, low=None, high=None):
+    result = float(value)
+    if not math.isfinite(result) or (low is not None and result < low) or (high is not None and result > high):
+        raise ValueError(f"{name} is out of range.")
+    return result
+
+
+def _slug(name):
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    if not slug:
+        raise ValueError("college_name must contain letters or numbers.")
+    return slug
+
+
+def _parse_request(event):
+    body = event.get("body")
     if not body:
         raise ValueError("Request body is missing.")
-
-    if event.get("isBase64Encoded"):  # Checks whether the body is Base64 encoded.
-        import base64  
-        body = base64.b64decode(body).decode("utf-8") 
-
-    data = json.loads(body) if isinstance(body, str) else body  # Parses JSON or accepts a dictionary.
-
-    required = ["college_name", "college_lat", "college_lon", "grounds"]  
-    missing = [field for field in required if field not in data]  # Finds missing request fields.
-    if missing:
-        raise ValueError(f"Missing required fields: {missing}")
-
-    if not isinstance(data["grounds"], list) or not data["grounds"]:  
-        raise ValueError("'grounds' must be a non-empty list.")
-
-    college_lat = float(data["college_lat"])  
-    college_lon = float(data["college_lon"])  
-
-    #Validating coordinates
-    haversine_km(college_lat, college_lon, college_lat, college_lon) 
-
-    for ground in data["grounds"]:  
-        for field in ("ground_id", "ground_name", "lat", "lon"):  
-            if field not in ground:
-                raise ValueError(f"Ground {ground} is missing required field: {field}")
-        haversine_km(college_lat, college_lon, float(ground["lat"]), float(ground["lon"]))  
-
-
-    data["college_lat"] = college_lat  
-    data["college_lon"] = college_lon  
-    data["max_travel_km"] = float(data.get("max_travel_km", 10))  # default travel limit.
-    data["window_start_hour"] = int(data.get("window_start_hour", 14))  # default start hour.
-    data["window_end_hour"] = int(data.get("window_end_hour", 18))  # default end hour.
-
-    # Time Validation
-    if not 0 <= data["window_start_hour"] <= 23: 
-        raise ValueError("window_start_hour must be between 0 and 23.")
-
-    if not 0 <= data["window_end_hour"] <= 23:  
-        raise ValueError("window_end_hour must be between 0 and 23.")
-
-    if data["max_travel_km"] < 0:  
-        raise ValueError("max_travel_km cannot be negative.")
-
-    return data  # Returns the validated request.
-
-
-def _pm25_to_aqi(pm25: float) -> int:
-    """Convert PM2.5 into an approximate Indian CPCB AQI value."""
-    breakpoints = [  # Defines CPCB PM2.5 concentration and AQI ranges.
-        (0, 30, 0, 50),
-        (31, 60, 51, 100),
-        (61, 90, 101, 200),
-        (91, 120, 201, 300),
-        (121, 250, 301, 400),
-        (251, 500, 401, 500),
-    ]
-
-    pm25 = max(0, pm25)  # Prevents negative PM2.5 concentrations.
-
-    for bp_low, bp_high, aqi_low, aqi_high in breakpoints:  # Searches for the matching breakpoint.
-        if bp_low <= pm25 <= bp_high: 
-            aqi = ((aqi_high - aqi_low) / (bp_high - bp_low)) * (pm25 - bp_low) + aqi_low  # Interpolates AQI.
-            return round(aqi) 
-    return 500  # Caps concentrations above the defined ranges at AQI 500.
+    if event.get("isBase64Encoded"):
+        import base64
+        body = base64.b64decode(body).decode("utf-8")
+    data = json.loads(body) if isinstance(body, str) else body
+    if not isinstance(data, dict):
+        raise ValueError("Request body must be a JSON object.")
+    name = str(data.get("college_name", "")).strip()
+    if not name:
+        raise ValueError("college_name is required.")
+    data["college_name"] = name
+    data["college_id"] = str(data.get("college_id") or _slug(name)).strip().lower()
+    data["college_lat"] = _number(data.get("college_lat"), "college_lat", -90, 90)
+    data["college_lon"] = _number(data.get("college_lon"), "college_lon", -180, 180)
+    if data.get("timezone", "Asia/Kolkata") != "Asia/Kolkata":
+        raise ValueError("timezone must be Asia/Kolkata.")
+    data["practice_date"] = date.fromisoformat(data.get("practice_date") or datetime.now(IST).date().isoformat())
+    data["window_start_hour"] = int(data.get("window_start_hour", 14))
+    data["window_end_hour"] = int(data.get("window_end_hour", 18))
+    if not (0 <= data["window_start_hour"] < data["window_end_hour"] <= 24):
+        raise ValueError("Window hours must satisfy 0 <= start < end <= 24.")
+    data["max_travel_km"] = _number(data.get("max_travel_km", 10), "max_travel_km", 0, 1000)
+    grounds = data.get("grounds") or []
+    if not isinstance(grounds, list):
+        raise ValueError("grounds must be an array.")
+    if len(grounds) > MAX_GROUNDS:
+        raise ValueError(f"At most {MAX_GROUNDS} grounds may be requested.")
+    clean = []
+    seen = set()
+    for ground in grounds:
+        if not isinstance(ground, dict):
+            raise ValueError("Each ground must be an object.")
+        gid, gname = str(ground.get("ground_id", "")).strip(), str(ground.get("ground_name", "")).strip()
+        if not gid or not gname:
+            raise ValueError("Each ground requires ground_id and ground_name.")
+        if gid in seen:
+            raise ValueError(f"Duplicate ground_id: {gid}.")
+        seen.add(gid)
+        lat = _number(ground.get("lat"), "ground lat", -90, 90)
+        lon = _number(ground.get("lon"), "ground lon", -180, 180)
+        distance = haversine_km(data["college_lat"], data["college_lon"], lat, lon)
+        clean.append({"ground_id": gid, "ground_name": gname, "lat": lat, "lon": lon,
+                      "college_distance_km": distance})
+    data["grounds"] = clean
+    return data
 
 
-def _aqi_category(aqi: int) -> str:
-    """Return the Indian AQI category for an AQI value."""
-    if aqi <= 50:
-        return "Good"
-    if aqi <= 100: 
-        return "Satisfactory"
-    if aqi <= 200:
-        return "Moderate"
-    if aqi <= 300: 
-        return "Poor"
-    if aqi <= 400: 
-        return "Very Poor"
-    return "Severe" 
-
-
-def _generate_forecast_hours(start_hour: int, end_hour: int) -> list:
-    """Generate upcoming UTC forecast hours inside the requested daily window."""
-    now = datetime.now(timezone.utc)  # Gets the current UTC time.
-    current_hour = now.replace(minute=0, second=0, microsecond=0)  
-
-    forecasts = []  # Creates the forecast-hour collection.
-
-    for offset in range(48):  # Looks ahead across the next 48 hours.
-        forecast_time = current_hour + timedelta(hours=offset)  
-        if start_hour <= forecast_time.hour <= end_hour:
-            forecasts.append(forecast_time)  # Adds matching hours to the collection.
-
-    return forecasts 
-
-
-def _mock_station(ground: dict, index: int) -> dict:
-    """Generate temporary station data for a ground."""
-    station = {  # Creates a temporary station record.
-        "station_id": MOCK_STATION_ID,  # Uses the temporary station ID.
-        "station_name": MOCK_STATION_NAME,  # Uses the temporary station name.
-        "lat": float(ground["lat"]) + 0.01,  # Places the mock station near the ground.
-        "lon": float(ground["lon"]) + 0.01,  # Places the mock station near the ground.
-        "pm25": MOCK_STATION_PM25 + (index * 3),  # Varies PM2.5 slightly for each ground.
-        "last_reported": (datetime.now(timezone.utc) - timedelta(minutes=MOCK_STATION_AGE_MINUTES)).isoformat(),  # Creates a recent timestamp.
-        "age_minutes": MOCK_STATION_AGE_MINUTES,  # Stores the mock reading age.
-    }
-
-    return station  # Returns the temporary station record.
-
-
-def _mock_forecast(ground: dict, index: int, forecast_time: datetime, offset: int) -> dict:
-    """Generate temporary Open-Meteo forecast data."""
-    return {  # Returns one temporary hourly forecast.
-        "hour": forecast_time.isoformat().replace("+00:00", "Z"),  # Stores the UTC forecast timestamp.
-        "model_pm25": 55.0 + (index * 4) + (offset * 1.5),  # Simulates modelled PM2.5.
-        "temp_c": 25.0 + (index * 0.5),  # Simulates temperature.
-        "wind_kmh": 8.0 + (offset % 5),  # Simulates wind speed.
-        "humidity_pct": 55.0 + (offset % 10),  # Simulates relative humidity.
-    }
-
-
-def _calculate_score(predicted_aqi: int, wind_kmh: float, temp_c: float, college_distance_km: float) -> float:
-    """Calculate a temporary practice suitability score."""
-    air_score = 100 - (predicted_aqi * 0.25)        # Rewards lower predicted AQI.
-    wind_score = min(wind_kmh, 10) * 0.8            # Rewards moderate wind for pollutant dispersion.
-    temperature_penalty = abs(temp_c - 28) * 0.5    # Penalizes temperatures away from 28 degrees Celsius.
-    distance_penalty = college_distance_km * 1.5    # Penalizes grounds farther from the college.
-    total_score = air_score + wind_score - temperature_penalty - distance_penalty  # Combines the temporary scoring factors.
-    return round(total_score, 2)  
-
-
-def _plan_ground(ground: dict, request_data: dict, forecast_hours: list, index: int) -> dict:
-    """Calculate trust, corrected forecasts and rankings for one ground."""
-
-    college_distance = haversine_km(  
-        request_data["college_lat"], 
-        request_data["college_lon"], 
-        float(ground["lat"]),  
-        float(ground["lon"]), 
-    )
-
-    station = _mock_station(ground, index)  # Gets temporary station data.
-
-    station_distance = haversine_km( 
-        float(ground["lat"]),  
-        float(ground["lon"]),
-        station["lat"], 
-        station["lon"],  
-    )
-
-    trust_result = evaluate_trust(  # Evaluates station reliability.
-        station_distance, 
-        station["age_minutes"], 
-    )
-
-    trust = trust_result["trust"]  # Extracts the trust tier.
-    trust_weight = trust_result["weight"]  # Extracts the trust correction weight.
-
-    _log("GROUND_INPUT", {  # Logs the ground and station input values.
-        "ground": ground, 
-        "college_distance_km": college_distance, 
-        "station": station,
-        "station_distance_km": station_distance,
-        "trust_result": trust_result, 
-    })
-
-    hourly_results = []  # Stores all hourly results for this ground.
-
-    for offset, forecast_time in enumerate(forecast_hours):  # Processes every requested forecast hour.
-        forecast = _mock_forecast(ground, index, forecast_time, offset)  # Generates temporary forecast data.
-        model_pm25 = forecast["model_pm25"]  
-        real_pm25 = station["pm25"]
-
-        bias_ratio = real_pm25 / max(model_pm25, 0.1) 
-        hours_ahead = max(0, (forecast_time - datetime.now(timezone.utc)).total_seconds() / 3600)  
-        decay = math.exp(-hours_ahead / 12) 
-        effective_weight = trust_weight * decay  
-        correction_factor = 1 + ((bias_ratio - 1) * effective_weight)  
-        corrected_pm25 = max(0, model_pm25 * correction_factor)  
-        predicted_aqi = _pm25_to_aqi(corrected_pm25)  
-        category = _aqi_category(predicted_aqi)  
-
-        score = _calculate_score(  
-            predicted_aqi,  
-            forecast["wind_kmh"],  
-            forecast["temp_c"],  
-            college_distance,  
+def _rate_limit(event):
+    ip = event.get("requestContext", {}).get("http", {}).get("sourceIp") or "unknown"
+    minute = int(time.time() // 60)
+    key = hashlib.sha256(f"{ip}:{minute}".encode()).hexdigest()
+    try:
+        _table("DYNAMODB_RATE_LIMITS_TABLE", "ClearAirRateLimits").update_item(
+            Key={"rate_key": key}, UpdateExpression="ADD request_count :inc SET #ttl = :ttl",
+            ExpressionAttributeNames={"#ttl": "ttl"},
+            ExpressionAttributeValues={":inc": 1, ":ttl": minute * 60 + 120},
+            ConditionExpression="attribute_not_exists(request_count) OR request_count < :limit",
         )
+    except Exception as exc:
+        if exc.__class__.__name__ == "ConditionalCheckFailedException":
+            return False
+        raise
+    return True
 
-        hourly_result = {  # Creates the complete hourly result.
-            "hour": forecast["hour"],  
-            "model_pm25": round(model_pm25, 2),  
-            "corrected_pm25": round(corrected_pm25, 2),  
-            "predicted_aqi": predicted_aqi,  
-            "aqi_category": category,  
-            "temp_c": forecast["temp_c"],  
-            "wind_kmh": forecast["wind_kmh"],  
-            "humidity_pct": forecast["humidity_pct"],
-            "bias_ratio": round(bias_ratio, 4), 
-            "decay": round(decay, 4), 
-            "effective_weight": round(effective_weight, 4), 
-            "correction_factor": round(correction_factor, 4),  
-            "score": score,  # Records suitability score.
-        }
 
-        hourly_results.append(hourly_result)  
+def _upsert_grounds(data):
+    table = _table("DYNAMODB_GROUNDS_TABLE", "ClearAirGrounds")
+    if data["grounds"]:
+        for ground in data["grounds"]:
+            table.put_item(Item=_ddb_safe({"college_id": data["college_id"], **ground,
+                                 "college_lat": data["college_lat"], "college_lon": data["college_lon"]}))
+        return data["grounds"]
+    response = table.query(KeyConditionExpression="college_id = :cid",
+                           ExpressionAttributeValues={":cid": data["college_id"]})
+    grounds = response.get("Items", [])
+    while response.get("LastEvaluatedKey"):
+        response = table.query(KeyConditionExpression="college_id = :cid",
+                               ExpressionAttributeValues={":cid": data["college_id"]},
+                               ExclusiveStartKey=response["LastEvaluatedKey"])
+        grounds.extend(response.get("Items", []))
+    for ground in grounds:
+        ground["lat"], ground["lon"] = float(ground["lat"]), float(ground["lon"])
+        ground["college_distance_km"] = haversine_km(data["college_lat"], data["college_lon"], ground["lat"], ground["lon"])
+    return grounds[:MAX_GROUNDS]
 
-        _log("HOURLY_CALCULATION", {  # Logs every intermediate hourly calculation.
-            "ground_id": ground["ground_id"],  
-            "forecast_input": forecast,  
-            "station_pm25": real_pm25, 
-            "trust": trust, 
-            "trust_weight": trust_weight,  
-            "bias_ratio": bias_ratio,  
-            "hours_ahead": hours_ahead,
-            "decay": decay,
-            "effective_weight": effective_weight, 
-            "correction_factor": correction_factor, 
-            "corrected_pm25": corrected_pm25, 
-            "predicted_aqi": predicted_aqi,  
-            "score": score, 
-        })
 
-    return {  # Returns all calculated information for this ground.
-        "ground_id": ground["ground_id"], 
-        "ground_name": ground["ground_name"],  
-        "lat": float(ground["lat"]),
-        "lon": float(ground["lon"]),  
-        "college_distance_km": college_distance,  
-        "station": { 
-            **station, 
-            "distance_km": station_distance, 
-            "aqi": _pm25_to_aqi(station["pm25"]), 
-            "aqi_category": _aqi_category(_pm25_to_aqi(station["pm25"])), 
-        },
-        "trust": trust, 
-        "trust_reason": trust_result["reason"], 
-        "hourly_forecast": hourly_results, 
-    }
+def _query_stations(lat, lon):
+    table = _table("DYNAMODB_STATIONS_TABLE", "ClearAirStations")
+    stations = {}
+    for bucket in neighbor_geo_buckets(lat, lon):
+        response = table.query(KeyConditionExpression="geo_bucket = :bucket",
+                               ExpressionAttributeValues={":bucket": bucket})
+        for station in response.get("Items", []):
+            stations[station["station_id"]] = station
+            if len(stations) >= MAX_STATIONS:
+                break
+    return list(stations.values())
+
+
+def _latest_reading(station_id):
+    response = _table("DYNAMODB_READINGS_TABLE", "ClearAirStationReadings").query(
+        KeyConditionExpression="station_id = :sid", ExpressionAttributeValues={":sid": station_id},
+        ScanIndexForward=False, Limit=1)
+    items = response.get("Items", [])
+    return items[0] if items else None
+
+
+def _parse_utc(value):
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def _collect_observations(ground, now):
+    observations, station_views = [], []
+    for meta in _query_stations(ground["lat"], ground["lon"]):
+        distance = haversine_km(ground["lat"], ground["lon"], float(meta["lat"]), float(meta["lon"]))
+        if distance > 20:
+            continue
+        reading = _latest_reading(meta["station_id"])
+        if not reading or reading.get("pm25") is None:
+            continue
+        try:
+            age = max(0.0, (now - _parse_utc(reading["reported_at"])).total_seconds() / 60)
+            trust_result = evaluate_trust(distance, age)
+            if trust_result["weight"] <= 0:
+                continue
+            obs = {"pm25": float(reading["pm25"]), "weight": trust_result["weight"]}
+            observations.append(obs)
+            station_views.append({**reading, **meta, "distance_km": distance,
+                                  "age_minutes": round(age), "trust": trust_result["trust"],
+                                  "trust_weight": trust_result["weight"], "trust_reason": trust_result["reason"]})
+        except (ValueError, TypeError, KeyError):
+            logger.warning("Ignoring invalid station reading for %s", meta.get("station_id"))
+    station_views.sort(key=lambda s: s["distance_km"])
+    return observations, station_views
+
+
+def _get_forecasts(ground, start_utc, end_utc):
+    table = _table("DYNAMODB_FORECASTS_TABLE", "ClearAirForecasts")
+    response = table.query(KeyConditionExpression="ground_id = :gid AND forecast_hour BETWEEN :start AND :end",
+                           ExpressionAttributeValues={":gid": ground["ground_id"],
+                                                      ":start": start_utc.isoformat().replace("+00:00", "Z"),
+                                                      ":end": (end_utc - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")})
+    rows = response.get("Items", [])
+    while response.get("LastEvaluatedKey"):
+        response = table.query(KeyConditionExpression="ground_id = :gid AND forecast_hour BETWEEN :start AND :end",
+                               ExpressionAttributeValues={":gid": ground["ground_id"],
+                                                          ":start": start_utc.isoformat().replace("+00:00", "Z"),
+                                                          ":end": (end_utc - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")},
+                               ExclusiveStartKey=response["LastEvaluatedKey"])
+        rows.extend(response.get("Items", []))
+    return {_parse_utc(row.get("forecast_hour", row.get("hour"))).replace(minute=0, second=0, microsecond=0): row for row in rows}
+
+
+def _fetch_missing(ground, missing):
+    if not missing:
+        return {}
+    try:
+        from lambda_fetcher.clients import fetch_openmeteo_hourly
+    except ImportError:
+        from clients import fetch_openmeteo_hourly
+    rows = fetch_openmeteo_hourly(ground["lat"], ground["lon"], forecast_days=3)
+    result = {}
+    for row in rows:
+        hour = _parse_utc(row["forecast_hour"]).replace(minute=0, second=0, microsecond=0)
+        if hour in missing:
+            result[hour] = row
+            try:
+                _table("DYNAMODB_FORECASTS_TABLE", "ClearAirForecasts").put_item(
+                    Item=_ddb_safe({"ground_id": ground["ground_id"], **row}))
+            except Exception:
+                logger.exception("Could not cache on-demand forecast for %s", ground["ground_id"])
+    return result
+
+
+def _plan_ground(ground, data, slots, now):
+    observations, stations = _collect_observations(ground, now)
+    total_weight = sum(item["weight"] for item in observations)
+    trust_weight = min(1.0, total_weight)
+    if stations:
+        primary = stations[0]
+        tier = primary["trust"] if len(stations) == 1 else max(stations, key=lambda s: s["trust_weight"])["trust"]
+        reason = f"{len(stations)} active station(s) within 20 km; closest is {primary['distance_km']:.1f} km away."
+        station = {**primary, "pm25": float(primary["pm25"])}
+    else:
+        trust_result = evaluate_trust(None, None)
+        tier, reason, station = trust_result["trust"], trust_result["reason"], None
+    start, end = slots[0], slots[-1] + timedelta(hours=1)
+    forecasts = _get_forecasts(ground, start, end)
+    missing = set(slots) - set(forecasts)
+    try:
+        forecasts.update(_fetch_missing(ground, missing))
+    except Exception:
+        logger.exception("On-demand forecast fetch failed for %s", ground["ground_id"])
+    missing = sorted(set(slots) - set(forecasts))
+    hourly = []
+    for slot in slots:
+        forecast = forecasts.get(slot)
+        if forecast is None:
+            continue
+        try:
+            model = float(forecast["model_pm25"])
+            if not math.isfinite(model) or model < 0:
+                continue
+            blend = compute_blended_bias_ratio(model, observations)
+            pm25 = correct_pm25_for_hour(model, blend, max(0, (slot - now).total_seconds() / 3600))
+            aqi, category = pm25_to_cpcb_aqi(pm25)
+            score = score_practice_window(aqi, ground["college_distance_km"], trust_weight)
+            advisory = sports_advisory(aqi)
+            hourly.append({"hour": slot.isoformat().replace("+00:00", "Z"),
+                           "hour_ist": slot.astimezone(IST).strftime("%H:%M IST"),
+                           "model_pm25": round(model, 2), "corrected_pm25": pm25,
+                           "predicted_aqi": aqi, "aqi_category": category,
+                           "aqi_basis": "PM2.5-Only Sub-Index Estimate (incomplete for official CPCB AQI)",
+                           "temp_c": forecast.get("temp_c"), "wind_kmh": forecast.get("wind_kmh"),
+                           "humidity_pct": forecast.get("humidity_pct"), "r_blend": blend,
+                           "trust_weight": round(trust_weight, 4), "score": score,
+                           "sports_advisory": advisory})
+        except (ValueError, TypeError, KeyError):
+            logger.warning("Skipping invalid forecast for %s at %s", ground["ground_id"], slot)
+    status = "complete" if not missing else ("partial" if hourly else "unavailable")
+    return {"ground_id": ground["ground_id"], "ground_name": ground.get("ground_name", ground["ground_id"]),
+            "lat": float(ground["lat"]), "lon": float(ground["lon"]),
+            "college_distance_km": ground["college_distance_km"], "forecast_status": status,
+            "skipped_hours": [h.isoformat().replace("+00:00", "Z") for h in missing],
+            "station": station, "stations": stations, "trust": tier,
+            "trust_weight": round(trust_weight, 4), "trust_reason": reason,
+            "sports_advisory": hourly[0]["sports_advisory"] if hourly else None,
+            "hourly_forecast": hourly}
 
 
 def lambda_handler(event, context):
-    """Entrypoint invoked by Amplify frontend via Lambda Function URL."""
-
-    method = event.get("requestContext", {}).get("http", {}).get("method", "POST") 
-
-    if method == "OPTIONS": 
-        return _cors_response(200, {"ok": True})  
-
-
-    try:  # Starts error handling for the planner.
-        request_data = _parse_request(event)  
-        _log("REQUEST_RECEIVED", request_data)  # Logs all validated request parameters.
-
-        forecast_hours = _generate_forecast_hours(  
-            request_data["window_start_hour"], 
-            request_data["window_end_hour"], 
-        )
-
-        if not forecast_hours:  # Checks whether the requested window contains forecast hours.
-            raise ValueError("No forecast hours found in the requested time window.")
-
-        all_results = []  # Stores results for every ground.
-
-        for index, ground in enumerate(request_data["grounds"]):  # Processes each candidate ground.
-            result = _plan_ground(ground, request_data, forecast_hours, index)  
-            all_results.append(result)  
-
-        eligible_results = [  # Filters grounds by the maximum travel distance.
-            ground for ground in all_results
-            if ground["college_distance_km"] <= request_data["max_travel_km"]
-        ]
-
-        ranked_pairs = []  # Stores all eligible ground-hour combinations.
-
-        for ground in eligible_results:  # Iterates over eligible grounds.
-            for hour in ground["hourly_forecast"]:  # Iterates over their forecast hours.
-                ranked_pairs.append({  
-                    "ground_id": ground["ground_id"],  
-                    "ground_name": ground["ground_name"], 
-                    "hour": hour["hour"],  
-                    "predicted_aqi": hour["predicted_aqi"], 
-                    "aqi_category": hour["aqi_category"], 
-                    "trust": ground["trust"], 
-                    "score": hour["score"],  
-                })
-
-        ranked_pairs.sort(key=lambda item: item["score"], reverse=True)  # Ranks highest suitability score first.
-
-        _log("FINAL_RANKINGS", {  # Logs the complete ranked list.
-            "ranked_pairs": ranked_pairs,  
-            "eligible_ground_count": len(eligible_results), 
-            "total_ground_count": len(all_results), 
-        })
-
-        best_pick = None  # Initializes the best recommendation.
-
-        if ranked_pairs:  # Checks whether any eligible candidate exists.
-            winner = ranked_pairs[0]  # Selects the highest-scoring candidate.
-            winning_ground = next(  # Finds the full ground record for the winner.
-                ground for ground in eligible_results
-                if ground["ground_id"] == winner["ground_id"]
-            )
-            winning_hour = next(  # Finds the full hourly forecast for the winner.
-                hour for hour in winning_ground["hourly_forecast"]
-                if hour["hour"] == winner["hour"]
-            )
-
-            best_pick = {  # Creates the frontend best-pick object.
-                "ground_id": winner["ground_id"],  
-                "ground_name": winner["ground_name"], 
-                "recommended_hour": winner["hour"],  
-                "predicted_aqi": winner["predicted_aqi"],  
-                "aqi_category": winner["aqi_category"], 
-                "trust": winner["trust"],
-                "note": (  # Creates a plain-language recommendation explanation.
-                    f"Nearest station is {winning_ground['station']['distance_km']} km away "
-                    f"and reported {winning_ground['station']['age_minutes']} minutes ago. "
-                    f"Station trust is {winning_ground['trust']}. "
-                    f"Temporary suitability score: {winning_hour['score']}."
-                ),
-            }
-
-        response_payload = {  # Builds the final API response.
-            "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-            "best_pick": best_pick, 
-            "rankings": ranked_pairs, 
-            "grounds": all_results,  # Returns detailed calculations for every ground.
-            "mode": "MOCK_DATA",  # Identifies the current temporary-data implementation.
-        }
-
-        _log("FINAL_RESPONSE", response_payload)  # Logs the complete response before returning it.
-
-        return _cors_response(200, response_payload)  # Sends the successful response to the frontend.
-
-    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as error:  # Handles invalid requests and data.
-        _log("REQUEST_ERROR", {"error": str(error)})  # Logs the validation or parsing error.
-        return _cors_response(400, {"error": str(error)})  # Returns a client error.
-
-    except Exception as error:  # Handles unexpected planner failures.
-        logger.exception("PLANNER_INTERNAL_ERROR")  # Logs the exception and traceback.
-        return _cors_response(500, {"error": "Internal planner error.", "details": str(error)})  # Returns a server error.
+    method = event.get("requestContext", {}).get("http", {}).get("method", "POST")
+    if method == "OPTIONS":
+        return _response(200, {"ok": True})
+    if method != "POST":
+        return _response(405, {"error": "Method not allowed."})
+    try:
+        data = _parse_request(event)
+        if not _rate_limit(event):
+            return _response(429, {"error": "Rate limit exceeded. Try again in a minute."})
+        grounds = _upsert_grounds(data)
+        if not grounds:
+            raise ValueError("No grounds supplied or saved for this college.")
+        start_local = datetime.combine(data["practice_date"], day_time(data["window_start_hour"]), IST)
+        end_local = datetime.combine(data["practice_date"], day_time(data["window_end_hour"] % 24), IST)
+        if data["window_end_hour"] == 24:
+            end_local = datetime.combine(data["practice_date"] + timedelta(days=1), day_time(0), IST)
+        slots, slot = [], start_local.astimezone(UTC)
+        end_utc = end_local.astimezone(UTC)
+        while slot < end_utc:
+            slots.append(slot)
+            slot += timedelta(hours=1)
+        if not slots:
+            raise ValueError("The requested practice window contains no hourly slots.")
+        now = datetime.now(UTC)
+        results = [_plan_ground(g, data, slots, now) for g in grounds]
+        eligible = [g for g in results if g["college_distance_km"] <= data["max_travel_km"]]
+        rankings = []
+        for ground in eligible:
+            for hour in ground["hourly_forecast"]:
+                rankings.append({"ground_id": ground["ground_id"], "ground_name": ground["ground_name"],
+                                 "hour": hour["hour"], "hour_ist": hour["hour_ist"],
+                                 "predicted_aqi": hour["predicted_aqi"], "aqi_category": hour["aqi_category"],
+                                 "aqi_basis": hour["aqi_basis"], "trust": ground["trust"],
+                                 "trust_weight": ground["trust_weight"], "score": hour["score"],
+                                 "sports_advisory": hour["sports_advisory"]})
+        rankings.sort(key=lambda item: (-item["score"], item["hour"], item["ground_id"]))
+        best = None
+        if rankings:
+            winner = rankings[0]
+            best = {**winner, "recommended_hour": winner["hour"],
+                    "note": next(g["trust_reason"] for g in eligible if g["ground_id"] == winner["ground_id"])}
+        payload = {"generated_at": now.isoformat().replace("+00:00", "Z"), "college_id": data["college_id"],
+                   "practice_date": data["practice_date"].isoformat(), "timezone": "Asia/Kolkata",
+                   "window_hours_ist": [slot.astimezone(IST).hour for slot in slots],
+                   "best_pick": best, "rankings": rankings, "grounds": results,
+                   "forecast_status": "complete" if all(g["forecast_status"] == "complete" for g in results) else
+                                     ("partial" if any(g["hourly_forecast"] for g in results) else "unavailable"),
+                   "mode": "DYNAMODB"}
+        return _response(200, payload)
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        return _response(400, {"error": str(exc)})
+    except Exception:
+        logger.exception("PLANNER_INTERNAL_ERROR")
+        return _response(500, {"error": "Internal planner error."})

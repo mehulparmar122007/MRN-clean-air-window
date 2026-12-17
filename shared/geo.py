@@ -39,8 +39,6 @@ def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
     return round(EARTH_RADIUS_KM * c, 2)
 
-<<<<<<< HEAD
-=======
 
 def _cell_indices(lat: float, lon: float) -> Tuple[int, int]:
     return math.floor(lat / GRID_STEP_DEG), math.floor(lon / GRID_STEP_DEG)
@@ -62,4 +60,3 @@ def neighbor_geo_buckets(lat: float, lon: float) -> List[str]:
             b_lon = (lon_idx + d_lon) * GRID_STEP_DEG
             buckets.append(f"{b_lat:.2f}_{b_lon:.2f}")
     return buckets
->>>>>>> c0899403d85c053cd644dbab54dd8134fd70acc7
