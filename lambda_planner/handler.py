@@ -210,17 +210,19 @@ def _collect_observations(ground, now):
 
 
 def _get_forecasts(ground, start_utc, end_utc):
+    query_start = start_utc.replace(minute=0, second=0, microsecond=0)
+    query_end = end_utc.replace(minute=0, second=0, microsecond=0)
     table = _table("DYNAMODB_FORECASTS_TABLE", "ClearAirForecasts")
     response = table.query(KeyConditionExpression="ground_id = :gid AND forecast_hour BETWEEN :start AND :end",
                            ExpressionAttributeValues={":gid": ground["ground_id"],
-                                                      ":start": start_utc.isoformat().replace("+00:00", "Z"),
-                                                      ":end": (end_utc - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")})
+                                                      ":start": query_start.isoformat().replace("+00:00", "Z"),
+                                                      ":end": (query_end - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")})
     rows = response.get("Items", [])
     while response.get("LastEvaluatedKey"):
         response = table.query(KeyConditionExpression="ground_id = :gid AND forecast_hour BETWEEN :start AND :end",
                                ExpressionAttributeValues={":gid": ground["ground_id"],
-                                                          ":start": start_utc.isoformat().replace("+00:00", "Z"),
-                                                          ":end": (end_utc - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")},
+                                                          ":start": query_start.isoformat().replace("+00:00", "Z"),
+                                                          ":end": (query_end - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")},
                                ExclusiveStartKey=response["LastEvaluatedKey"])
         rows.extend(response.get("Items", []))
     return {_parse_utc(row.get("forecast_hour", row.get("hour"))).replace(minute=0, second=0, microsecond=0): row for row in rows}
@@ -237,8 +239,10 @@ def _fetch_missing(ground, missing):
     result = {}
     for row in rows:
         hour = _parse_utc(row["forecast_hour"]).replace(minute=0, second=0, microsecond=0)
-        if hour in missing:
-            result[hour] = row
+        matched = [slot for slot in missing if slot.replace(minute=0, second=0, microsecond=0) == hour]
+        for slot in matched:
+            result[slot] = row
+        if matched:
             try:
                 _table("DYNAMODB_FORECASTS_TABLE", "ClearAirForecasts").put_item(
                     Item=_ddb_safe({"ground_id": ground["ground_id"], **row}))
@@ -260,7 +264,9 @@ def _plan_ground(ground, data, slots, now):
         trust_result = evaluate_trust(None, None)
         tier, reason, station = trust_result["trust"], trust_result["reason"], None
     start, end = slots[0], slots[-1] + timedelta(hours=1)
-    forecasts = _get_forecasts(ground, start, end)
+    stored = _get_forecasts(ground, start, end)
+    forecasts = {slot: stored.get(slot.replace(minute=0, second=0, microsecond=0))
+                 for slot in slots if stored.get(slot.replace(minute=0, second=0, microsecond=0)) is not None}
     missing = set(slots) - set(forecasts)
     try:
         forecasts.update(_fetch_missing(ground, missing))
