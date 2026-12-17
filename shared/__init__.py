@@ -1,7 +1,25 @@
 """Shared pure-Python utilities for Clear Air Window Lambdas."""
 
-from .aqi import pm25_to_cpcb_aqi
-from .geo import haversine_km
-from .trust import evaluate_trust
+from .aqi import compute_cpcb_aqi, pm25_to_cpcb_aqi, pollutant_sub_index, sports_advisory
+from .forecast import (
+    compute_blended_bias_ratio,
+    correct_pm25_for_hour,
+    score_practice_window,
+)
+from .geo import geo_bucket, haversine_km, neighbor_geo_buckets
+from .trust import evaluate_trust, station_trust_weight
 
-__all__ = ["pm25_to_cpcb_aqi", "haversine_km", "evaluate_trust"]
+__all__ = [
+    "compute_cpcb_aqi",
+    "pm25_to_cpcb_aqi",
+    "pollutant_sub_index",
+    "sports_advisory",
+    "compute_blended_bias_ratio",
+    "correct_pm25_for_hour",
+    "score_practice_window",
+    "geo_bucket",
+    "haversine_km",
+    "neighbor_geo_buckets",
+    "evaluate_trust",
+    "station_trust_weight",
+]

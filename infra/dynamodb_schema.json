@@ -25,6 +25,18 @@
       ]
     },
     {
+      "TableName": "ClearAirStations",
+      "BillingMode": "PAY_PER_REQUEST",
+      "AttributeDefinitions": [
+        { "AttributeName": "geo_bucket", "AttributeType": "S" },
+        { "AttributeName": "station_id", "AttributeType": "S" }
+      ],
+      "KeySchema": [
+        { "AttributeName": "geo_bucket", "KeyType": "HASH" },
+        { "AttributeName": "station_id", "KeyType": "RANGE" }
+      ]
+    },
+    {
       "TableName": "ClearAirForecasts",
       "BillingMode": "PAY_PER_REQUEST",
       "AttributeDefinitions": [
@@ -35,6 +47,20 @@
         { "AttributeName": "ground_id", "KeyType": "HASH" },
         { "AttributeName": "forecast_hour", "KeyType": "RANGE" }
       ]
+    },
+    {
+      "TableName": "ClearAirRateLimits",
+      "BillingMode": "PAY_PER_REQUEST",
+      "AttributeDefinitions": [
+        { "AttributeName": "rate_key", "AttributeType": "S" }
+      ],
+      "KeySchema": [
+        { "AttributeName": "rate_key", "KeyType": "HASH" }
+      ],
+      "TimeToLiveSpecification": {
+        "Enabled": true,
+        "AttributeName": "ttl"
+      }
     }
   ]
 }
