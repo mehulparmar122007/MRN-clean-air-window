@@ -1,0 +1,2 @@
+# Uses Python stdlib + boto3 (built into AWS Lambda).
+# Add third-party packages here only if strictly needed.

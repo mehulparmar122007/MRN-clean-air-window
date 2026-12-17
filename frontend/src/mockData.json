@@ -1,0 +1,74 @@
+{
+  "generated_at": "2026-12-17T12:00:00Z",
+  "best_pick": {
+    "ground_id": "ground-a",
+    "ground_name": "University Cricket Ground",
+    "recommended_hour": "2026-12-17T14:00:00Z",
+    "predicted_aqi": 142,
+    "aqi_category": "Moderate",
+    "trust": "High",
+    "note": "Nearest station is 1.4 km away and reported 20 min ago. Afternoon wind improves dispersion."
+  },
+  "grounds": [
+    {
+      "ground_id": "ground-a",
+      "ground_name": "University Cricket Ground",
+      "lat": 22.294,
+      "lon": 70.746,
+      "college_distance_km": 0.5,
+      "station": {
+        "station_id": "12345",
+        "station_name": "Kalawad Road CPCB",
+        "distance_km": 1.4,
+        "pm25": 92.4,
+        "aqi": 209,
+        "aqi_category": "Poor",
+        "last_reported": "2026-12-17T11:40:00Z",
+        "age_minutes": 20
+      },
+      "trust": "High",
+      "trust_reason": "Station within 3 km and reported under 1 hour ago",
+      "hourly_forecast": [
+        {
+          "hour": "2026-12-17T14:00:00Z",
+          "model_pm25": 62.0,
+          "corrected_pm25": 72.5,
+          "predicted_aqi": 142,
+          "temp_c": 26.5,
+          "wind_kmh": 11.2,
+          "score": 81.4
+        }
+      ]
+    },
+    {
+      "ground_id": "ground-b",
+      "ground_name": "Outskirts Ring Road Ground",
+      "lat": 22.245,
+      "lon": 70.821,
+      "college_distance_km": 9.8,
+      "station": {
+        "station_id": "67890",
+        "station_name": "Industrial Estate Station",
+        "distance_km": 9.4,
+        "pm25": 68.0,
+        "aqi": 127,
+        "aqi_category": "Moderate",
+        "last_reported": "2026-12-17T06:30:00Z",
+        "age_minutes": 330
+      },
+      "trust": "Low",
+      "trust_reason": "Rough estimate: station is 9.4 km away and reported 5.5 hours ago",
+      "hourly_forecast": [
+        {
+          "hour": "2026-12-17T14:00:00Z",
+          "model_pm25": 65.0,
+          "corrected_pm25": 65.5,
+          "predicted_aqi": 119,
+          "temp_c": 26.8,
+          "wind_kmh": 10.5,
+          "score": 62.0
+        }
+      ]
+    }
+  ]
+}

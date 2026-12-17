@@ -1,0 +1,7 @@
+{
+  "rule_name": "ClearAirHourlyFetchRule",
+  "schedule_expression": "rate(1 hour)",
+  "state": "ENABLED",
+  "description": "Triggers lambda_fetcher every hour to pull OpenAQ station readings and Open-Meteo forecasts into DynamoDB.",
+  "target_lambda": "clear-air-fetcher"
+}

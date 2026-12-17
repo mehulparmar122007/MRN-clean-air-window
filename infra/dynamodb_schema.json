@@ -1,0 +1,40 @@
+{
+  "tables": [
+    {
+      "TableName": "ClearAirGrounds",
+      "BillingMode": "PAY_PER_REQUEST",
+      "AttributeDefinitions": [
+        { "AttributeName": "college_id", "AttributeType": "S" },
+        { "AttributeName": "ground_id", "AttributeType": "S" }
+      ],
+      "KeySchema": [
+        { "AttributeName": "college_id", "KeyType": "HASH" },
+        { "AttributeName": "ground_id", "KeyType": "RANGE" }
+      ]
+    },
+    {
+      "TableName": "ClearAirStationReadings",
+      "BillingMode": "PAY_PER_REQUEST",
+      "AttributeDefinitions": [
+        { "AttributeName": "station_id", "AttributeType": "S" },
+        { "AttributeName": "reported_at", "AttributeType": "S" }
+      ],
+      "KeySchema": [
+        { "AttributeName": "station_id", "KeyType": "HASH" },
+        { "AttributeName": "reported_at", "KeyType": "RANGE" }
+      ]
+    },
+    {
+      "TableName": "ClearAirForecasts",
+      "BillingMode": "PAY_PER_REQUEST",
+      "AttributeDefinitions": [
+        { "AttributeName": "ground_id", "AttributeType": "S" },
+        { "AttributeName": "forecast_hour", "AttributeType": "S" }
+      ],
+      "KeySchema": [
+        { "AttributeName": "ground_id", "KeyType": "HASH" },
+        { "AttributeName": "forecast_hour", "KeyType": "RANGE" }
+      ]
+    }
+  ]
+}

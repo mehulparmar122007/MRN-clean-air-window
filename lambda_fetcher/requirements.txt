@@ -1,0 +1,2 @@
+# Uses Python stdlib (urllib.request, json, math, datetime) + boto3 (built into AWS Lambda).
+# Add third-party packages here only if strictly needed.
