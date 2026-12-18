@@ -3,11 +3,11 @@
   "best_pick": {
     "ground_id": "ground-a",
     "ground_name": "University Cricket Ground",
-    "recommended_hour": "2026-12-17T14:00:00Z",
-    "predicted_aqi": 142,
+    "recommended_hour": "2026-12-17T15:00:00Z",
+    "predicted_aqi": 128,
     "aqi_category": "Moderate",
     "trust": "High",
-    "note": "Nearest station is 1.4 km away and reported 20 min ago. Afternoon wind improves dispersion."
+    "note": "Nearest station is 1.4 km away and reported 20 min ago. Afternoon wind improves dispersion by 3 PM."
   },
   "grounds": [
     {
@@ -19,6 +19,8 @@
       "station": {
         "station_id": "12345",
         "station_name": "Kalawad Road CPCB",
+        "lat": 22.285,
+        "lon": 70.758,
         "distance_km": 1.4,
         "pm25": 92.4,
         "aqi": 209,
@@ -29,15 +31,10 @@
       "trust": "High",
       "trust_reason": "Station within 3 km and reported under 1 hour ago",
       "hourly_forecast": [
-        {
-          "hour": "2026-12-17T14:00:00Z",
-          "model_pm25": 62.0,
-          "corrected_pm25": 72.5,
-          "predicted_aqi": 142,
-          "temp_c": 26.5,
-          "wind_kmh": 11.2,
-          "score": 81.4
-        }
+        { "hour": "2026-12-17T14:00:00Z", "model_pm25": 62.0, "corrected_pm25": 72.5, "predicted_aqi": 142, "temp_c": 26.5, "wind_kmh": 11.2, "score": 81.4 },
+        { "hour": "2026-12-17T15:00:00Z", "model_pm25": 54.0, "corrected_pm25": 63.0, "predicted_aqi": 128, "temp_c": 27.1, "wind_kmh": 14.8, "score": 88.2 },
+        { "hour": "2026-12-17T16:00:00Z", "model_pm25": 58.0, "corrected_pm25": 68.0, "predicted_aqi": 136, "temp_c": 26.2, "wind_kmh": 12.1, "score": 84.5 },
+        { "hour": "2026-12-17T17:00:00Z", "model_pm25": 70.0, "corrected_pm25": 82.0, "predicted_aqi": 164, "temp_c": 24.4, "wind_kmh": 8.4, "score": 71.0 }
       ]
     },
     {
@@ -49,6 +46,8 @@
       "station": {
         "station_id": "67890",
         "station_name": "Industrial Estate Station",
+        "lat": 22.262,
+        "lon": 70.790,
         "distance_km": 9.4,
         "pm25": 68.0,
         "aqi": 127,
@@ -59,15 +58,10 @@
       "trust": "Low",
       "trust_reason": "Rough estimate: station is 9.4 km away and reported 5.5 hours ago",
       "hourly_forecast": [
-        {
-          "hour": "2026-12-17T14:00:00Z",
-          "model_pm25": 65.0,
-          "corrected_pm25": 65.5,
-          "predicted_aqi": 119,
-          "temp_c": 26.8,
-          "wind_kmh": 10.5,
-          "score": 62.0
-        }
+        { "hour": "2026-12-17T14:00:00Z", "model_pm25": 65.0, "corrected_pm25": 65.5, "predicted_aqi": 119, "temp_c": 26.8, "wind_kmh": 10.5, "score": 62.0 },
+        { "hour": "2026-12-17T15:00:00Z", "model_pm25": 60.0, "corrected_pm25": 61.0, "predicted_aqi": 112, "temp_c": 27.3, "wind_kmh": 13.0, "score": 66.5 },
+        { "hour": "2026-12-17T16:00:00Z", "model_pm25": 64.0, "corrected_pm25": 65.0, "predicted_aqi": 118, "temp_c": 26.5, "wind_kmh": 11.4, "score": 63.2 },
+        { "hour": "2026-12-17T17:00:00Z", "model_pm25": 76.0, "corrected_pm25": 78.0, "predicted_aqi": 152, "temp_c": 24.8, "wind_kmh": 7.9, "score": 52.8 }
       ]
     }
   ]
