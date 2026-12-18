@@ -52,7 +52,9 @@ def _response(status, payload):
 
 def _table(env_name, default):
     import boto3
-    return boto3.resource("dynamodb").Table(os.environ.get(env_name, default))
+    return boto3.resource("dynamodb", region_name=os.environ.get("AWS_REGION", "ap-south-1")).Table(
+        os.environ.get(env_name, default)
+    )
 
 
 def _number(value, name, low=None, high=None):
@@ -127,7 +129,7 @@ def _rate_limit(event):
         _table("DYNAMODB_RATE_LIMITS_TABLE", "ClearAirRateLimits").update_item(
             Key={"rate_key": key}, UpdateExpression="ADD request_count :inc SET #ttl = :ttl",
             ExpressionAttributeNames={"#ttl": "ttl"},
-            ExpressionAttributeValues={":inc": 1, ":ttl": minute * 60 + 120},
+            ExpressionAttributeValues={":inc": 1, ":ttl": minute * 60 + 120, ":limit": MAX_REQUESTS_PER_MINUTE},
             ConditionExpression="attribute_not_exists(request_count) OR request_count < :limit",
         )
     except Exception as exc:
@@ -167,7 +169,7 @@ def _query_stations(lat, lon):
         for station in response.get("Items", []):
             stations[station["station_id"]] = station
             if len(stations) >= MAX_STATIONS:
-                break
+                return list(stations.values())
     return list(stations.values())
 
 
@@ -263,16 +265,30 @@ def _plan_ground(ground, data, slots, now):
     else:
         trust_result = evaluate_trust(None, None)
         tier, reason, station = trust_result["trust"], trust_result["reason"], None
-    start, end = slots[0], slots[-1] + timedelta(hours=1)
+    now_hour = now.replace(minute=0, second=0, microsecond=0)
+    start = min(now_hour, slots[0])
+    end = max(now_hour + timedelta(hours=1), slots[-1] + timedelta(hours=1))
     stored = _get_forecasts(ground, start, end)
     forecasts = {slot: stored.get(slot.replace(minute=0, second=0, microsecond=0))
                  for slot in slots if stored.get(slot.replace(minute=0, second=0, microsecond=0)) is not None}
     missing = set(slots) - set(forecasts)
-    try:
-        forecasts.update(_fetch_missing(ground, missing))
-    except Exception:
-        logger.exception("On-demand forecast fetch failed for %s", ground["ground_id"])
+    need_now = observations and now_hour not in stored
+    if missing or need_now:
+        fetch_targets = set(missing) | ({now_hour} if need_now else set())
+        try:
+            fetched = _fetch_missing(ground, fetch_targets)
+            if now_hour in fetched:
+                stored[now_hour] = fetched[now_hour]
+            for slot in missing:
+                if slot in fetched:
+                    forecasts[slot] = fetched[slot]
+        except Exception:
+            logger.exception("On-demand forecast fetch failed for %s", ground["ground_id"])
     missing = sorted(set(slots) - set(forecasts))
+    now_forecast = stored.get(now_hour)
+    model_now = None
+    if now_forecast is not None and now_forecast.get("model_pm25") is not None:
+        model_now = float(now_forecast["model_pm25"])
     hourly = []
     for slot in slots:
         forecast = forecasts.get(slot)
@@ -282,7 +298,8 @@ def _plan_ground(ground, data, slots, now):
             model = float(forecast["model_pm25"])
             if not math.isfinite(model) or model < 0:
                 continue
-            blend = compute_blended_bias_ratio(model, observations)
+            ref_model = model_now if (model_now is not None and math.isfinite(model_now) and model_now >= 0) else model
+            blend = compute_blended_bias_ratio(ref_model, observations)
             pm25 = correct_pm25_for_hour(model, blend, max(0, (slot - now).total_seconds() / 3600))
             aqi, category = pm25_to_cpcb_aqi(pm25)
             score = score_practice_window(aqi, ground["college_distance_km"], trust_weight)

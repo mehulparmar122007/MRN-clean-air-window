@@ -12,6 +12,9 @@ foreach ($fn in @("lambda_fetcher", "lambda_planner")) {
     New-Item -ItemType Directory -Path $Stage | Out-Null
 
     Copy-Item (Join-Path $Root "$fn\*") -Destination $Stage -Recurse -Exclude "README.md", "requirements.txt", "__pycache__"
+    if ($fn -eq "lambda_planner") {
+        Copy-Item (Join-Path $Root "lambda_fetcher\clients.py") -Destination (Join-Path $Stage "clients.py")
+    }
     Copy-Item (Join-Path $Root "shared") -Destination (Join-Path $Stage "shared") -Recurse
 
     Get-ChildItem $Stage -Directory -Filter "__pycache__" -Recurse | Remove-Item -Recurse -Force
