@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import mockData from "./mockData.json";
 import MapView from "./MapView.jsx";
 
@@ -117,6 +117,11 @@ function buildSampleData(college, grounds, hours) {
         lat: g.lat,
         lon: g.lon,
         college_distance_km: distanceKm(college.lat, college.lon, g.lat, g.lon),
+        hourly_forecast: (existing.hourly_forecast ?? []).map((item, i) => ({
+          ...item,
+          rain_pct: item.rain_pct ?? (i === 2 ? 35 : 5),
+          humidity_pct: item.humidity_pct ?? 48 + i * 4,
+        })),
       };
     }
 
@@ -138,6 +143,8 @@ function buildSampleData(college, grounds, hours) {
         predicted_aqi: predictedAqi,
         temp_c: Number((26.5 - (h - hours.start) * 0.6).toFixed(1)),
         wind_kmh: Number((10.5 + (h === hours.start + 1 ? 3.5 : 0.8)).toFixed(1)),
+        rain_pct: h === hours.start + 2 ? 35 : 5,
+        humidity_pct: Math.round(48 + (h - hours.start) * 4),
         score: Number((100 - predictedAqi * 0.2 - stationDist * 1.5).toFixed(1)),
       });
     }
@@ -228,6 +235,190 @@ function getSafetyVerdict(aqi, modeKey) {
     level: "avoid",
     text: "High smog: consider shorter indoor drills or rescheduling",
   };
+}
+
+// 1. Circular AQI Arc Gauge (BreatheairMind style)
+function AqiGauge({ aqi, category }) {
+  const pct = Math.min(1, Math.max(0.04, aqi / 300));
+  const arcLen = 188.5; // Semi-circle circumference for r=60
+  const dashOffset = arcLen * (1 - pct);
+  const strokeColor = aqiColor(aqi);
+
+  return (
+    <div className="gauge-wrap">
+      <svg className="gauge-svg" viewBox="0 0 150 90">
+        <path
+          d="M 15 75 A 60 60 0 0 1 135 75"
+          fill="none"
+          stroke="rgba(255,255,255,0.22)"
+          strokeWidth="12"
+          strokeLinecap="round"
+        />
+        <path
+          d="M 15 75 A 60 60 0 0 1 135 75"
+          fill="none"
+          stroke={strokeColor}
+          strokeWidth="12"
+          strokeLinecap="round"
+          strokeDasharray={arcLen}
+          strokeDashoffset={dashOffset}
+          style={{ transition: "stroke-dashoffset 0.6s ease" }}
+        />
+      </svg>
+      <div className="gauge-text">
+        <div className="gauge-value">{aqi}</div>
+        <div className="gauge-label">{category}</div>
+      </div>
+    </div>
+  );
+}
+
+// 2. Smooth SVG Hourly Forecast Line Chart
+function ForecastLineChart({ forecast }) {
+  if (!forecast || forecast.length === 0) return null;
+  const w = 520;
+  const h = 140;
+  const padX = 32;
+  const padY = 24;
+  const maxAqi = Math.max(...forecast.map((d) => d.predicted_aqi), 150);
+  const minAqi = Math.min(...forecast.map((d) => d.predicted_aqi), 40);
+  const range = Math.max(10, maxAqi - minAqi);
+
+  const pts = forecast.map((d, i) => {
+    const x =
+      forecast.length === 1
+        ? w / 2
+        : padX + (i / (forecast.length - 1)) * (w - padX * 2);
+    const y = h - padY - ((d.predicted_aqi - minAqi) / range) * (h - padY * 2);
+    return { ...d, x, y };
+  });
+
+  const linePath = pts.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x} ${p.y}`).join(" ");
+  const areaPath = `${linePath} L ${pts[pts.length - 1].x} ${h - padY} L ${pts[0].x} ${h - padY} Z`;
+
+  return (
+    <div className="svg-chart-wrap">
+      <svg className="svg-chart" viewBox={`0 0 ${w} ${h}`}>
+        <defs>
+          <linearGradient id="aqiAreaGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#0f766e" stopOpacity="0.28" />
+            <stop offset="100%" stopColor="#0f766e" stopOpacity="0.02" />
+          </linearGradient>
+        </defs>
+        <path d={areaPath} fill="url(#aqiAreaGrad)" />
+        <path d={linePath} fill="none" stroke="#0f766e" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+        {pts.map((p) => (
+          <g key={p.hour}>
+            <circle cx={p.x} cy={p.y} r="5" fill="#fff" stroke={aqiColor(p.predicted_aqi)} strokeWidth="3" />
+            <text x={p.x} y={p.y - 10} textAnchor="middle" fontSize="11" fontWeight="700" fill="#0f172a">
+              {p.predicted_aqi}
+            </text>
+            <text x={p.x} y={h - 6} textAnchor="middle" fontSize="10" fontWeight="600" fill="#64748b">
+              {shortTime(p.hour)}
+            </text>
+          </g>
+        ))}
+      </svg>
+    </div>
+  );
+}
+
+// 3. Ground Comparison Bar Chart (side-by-side with Practice Intensity limit line)
+function GroundComparisonBars({ grounds, limitAqi, modeLabel }) {
+  if (!grounds || grounds.length === 0) return null;
+  const rows = grounds.map((g) => {
+    const top = [...(g.hourly_forecast ?? [])].sort((a, b) => b.score - a.score)[0];
+    return {
+      id: g.ground_id,
+      name: g.ground_name.length > 16 ? g.ground_name.slice(0, 15) + "…" : g.ground_name,
+      aqi: top?.predicted_aqi ?? 0,
+    };
+  });
+
+  const w = 560;
+  const h = 160;
+  const padL = 36;
+  const padR = 16;
+  const padT = 22;
+  const padB = 34;
+  const chartH = h - padT - padB;
+  const maxVal = Math.max(limitAqi + 30, ...rows.map((r) => r.aqi), 150);
+
+  const yFor = (val) => padT + chartH - (val / maxVal) * chartH;
+  const slotW = (w - padL - padR) / rows.length;
+  const barW = Math.min(48, slotW * 0.55);
+  const limitY = yFor(limitAqi);
+
+  return (
+    <div className="comp-bar-card">
+      <div className="comp-bar-title">
+        <span>Best AQI by Ground</span>
+        <span style={{ color: "#dc2626", fontWeight: 600 }}>
+          — — {modeLabel} Limit ({limitAqi})
+        </span>
+      </div>
+      <svg className="comp-bar-svg" viewBox={`0 0 ${w} ${h}`}>
+        {/* Baseline */}
+        <line x1={padL} y1={padT + chartH} x2={w - padR} y2={padT + chartH} stroke="#cbd5e1" strokeWidth="1" />
+
+        {/* Safety limit dashed line */}
+        <line
+          x1={padL}
+          y1={limitY}
+          x2={w - padR}
+          y2={limitY}
+          stroke="#dc2626"
+          strokeWidth="1.5"
+          strokeDasharray="5 4"
+        />
+        <text x={padL - 6} y={limitY + 3} textAnchor="end" fontSize="9" fontWeight="700" fill="#dc2626">
+          {limitAqi}
+        </text>
+
+        {/* Ground bars */}
+        {rows.map((r, i) => {
+          const cx = padL + i * slotW + slotW / 2;
+          const x = cx - barW / 2;
+          const y = yFor(r.aqi);
+          const bh = Math.max(4, padT + chartH - y);
+          return (
+            <g key={r.id}>
+              <rect x={x} y={y} width={barW} height={bh} rx="6" fill={aqiColor(r.aqi)} />
+              <text x={cx} y={y - 6} textAnchor="middle" fontSize="11" fontWeight="800" fill="#0f172a">
+                {r.aqi}
+              </text>
+              <text x={cx} y={h - 12} textAnchor="middle" fontSize="10" fontWeight="600" fill="#334155">
+                {r.name}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+
+// 4. Wind Speed Mini Bars (km/h per hour)
+function WindMiniBars({ forecast }) {
+  if (!forecast || forecast.length === 0) return null;
+  const maxWind = Math.max(...forecast.map((d) => d.wind_kmh ?? 0), 15);
+
+  return (
+    <div className="wind-bars-wrap">
+      <div className="wind-bars-label">Hourly Wind Speed (km/h)</div>
+      <div className="wind-bars-grid">
+        {forecast.map((d) => {
+          const pct = Math.max(12, Math.round(((d.wind_kmh ?? 0) / maxWind) * 100));
+          return (
+            <div key={d.hour} className="wind-bar-col">
+              <span className="wind-bar-val">{d.wind_kmh}</span>
+              <div className="wind-bar-fill" style={{ height: `${pct}%` }} />
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
 }
 
 export default function App() {
@@ -465,6 +656,13 @@ export default function App() {
     }
   }
 
+  useEffect(() => {
+    if (!data || !API_URL) return;
+    const id = setInterval(() => {
+      findWindow();
+    }, 5 * 60 * 1000);
+    return () => clearInterval(id);
+  }, [data, API_URL]);
 
   const best = data?.best_pick;
 
@@ -489,16 +687,36 @@ export default function App() {
 
   return (
     <main>
-      <header className="app-header">
-        <div>
-          <h1>Clear Air Window</h1>
-          <p>Pick the best time and ground for cricket practice.</p>
+      <header className="app-header glass-nav">
+        <div className="brand-group">
+          <div className="brand-icon" aria-hidden="true">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M17.7 7.7a2.5 2.5 0 1 1 1.8 4.3H2" />
+              <path d="M9.6 4.6A2 2 0 1 1 11 8H2" />
+              <path d="M12.6 19.4A2 2 0 1 0 14 16H2" />
+            </svg>
+          </div>
+          <div>
+            <div className="brand-title-row">
+              <h1>Clear Air Window</h1>
+              <span className="brand-chip">Cricket Planner</span>
+            </div>
+            <p className="brand-sub">Real-time air quality & ground scheduling</p>
+          </div>
         </div>
+
+        <nav className="nav-pills" aria-label="Jump to section">
+          {data && <a href="#comparison">Comparison</a>}
+          {data && <a href="#timeline">Timeline</a>}
+          {data && <a href="#charts">Charts</a>}
+        </nav>
+
         <div className="header-meta">
           {data?.generated_at && (
             <>
               <span className="freshness-pill">
-                Updated: {time(data.generated_at)}
+                <i className={`live-dot ${best?.trust === "Low" ? "stale" : ""}`} />
+                {API_URL ? "Live" : "Sample"} · {shortTime(data.generated_at)}
               </span>
               <button
                 type="button"
@@ -506,11 +724,10 @@ export default function App() {
                 onClick={findWindow}
                 disabled={loading}
               >
-                {loading ? "Refreshing…" : "Refresh"}
+                {loading ? "…" : "Refresh"}
               </button>
             </>
           )}
-          <span className="header-tag">Cricket Practice Planner</span>
         </div>
       </header>
 
@@ -543,10 +760,7 @@ export default function App() {
                 </button>
               </div>
             </div>
-            <div className="best-aqi-box">
-              <div className="best-aqi-value">{best.predicted_aqi}</div>
-              <div className="best-aqi-label">AQI · {best.aqi_category}</div>
-            </div>
+            <AqiGauge aqi={best.predicted_aqi} category={best.aqi_category} />
           </div>
 
           {winnerGround && runnerUpGround && (
@@ -593,6 +807,35 @@ export default function App() {
               </div>
             </details>
           )}
+        </section>
+      )}
+
+      {best && winnerGround && (
+        <section className="kpi-strip">
+          <div className="kpi-tile">
+            <span className="kpi-label">Winning AQI</span>
+            <span className="kpi-value" style={{ color: aqiColor(best.predicted_aqi) }}>
+              {best.predicted_aqi}
+            </span>
+            <span className="kpi-sub">{best.aqi_category}</span>
+          </div>
+          <div className="kpi-tile">
+            <span className="kpi-label">Station PM2.5</span>
+            <span className="kpi-value">
+              {winnerGround.station?.pm25 ?? "—"} <small style={{ fontSize: "0.75rem" }}>µg/m³</small>
+            </span>
+            <span className="kpi-sub">{winnerGround.station?.distance_km ?? "—"} km from ground</span>
+          </div>
+          <div className="kpi-tile">
+            <span className="kpi-label">Station Freshness</span>
+            <span className="kpi-value">{age(winnerGround.station?.last_reported)}</span>
+            <span className="kpi-sub">{winnerGround.trust} trust reading</span>
+          </div>
+          <div className="kpi-tile">
+            <span className="kpi-label">Travel Distance</span>
+            <span className="kpi-value">{winnerGround.college_distance_km} km</span>
+            <span className="kpi-sub">From {college.name.split(",")[0]}</span>
+          </div>
         </section>
       )}
 
@@ -829,6 +1072,16 @@ export default function App() {
             onAdd={addGround}
             onMoveGround={moveGround}
           />
+          {best && (
+            <div className="map-float-card">
+              <div className="map-float-tag">Best Window</div>
+              <div className="map-float-aqi">
+                {best.predicted_aqi}
+                <span>AQI</span>
+              </div>
+              <div className="map-float-name">{best.ground_name}</div>
+            </div>
+          )}
           <div className="map-legend">
             <span className="legend-item">
               <i className="legend-dot" style={{ background: "#1d4ed8" }} />
@@ -855,7 +1108,7 @@ export default function App() {
       </div>
 
       {data && (
-        <section className="card">
+        <section className="card" id = "comparison">
           <h2 className="card-title">Ground Comparison</h2>
           {data.grounds.some((g) => g.trust === "Low") && (
             <div className="warning-callout" role="alert">
@@ -872,6 +1125,38 @@ export default function App() {
               </span>
             </div>
           )}
+          <div className="bento-ground-grid">
+            {data.grounds.map((g) => {
+              const top = [...(g.hourly_forecast ?? [])].sort((a, b) => b.score - a.score)[0];
+              const aqi = top?.predicted_aqi ?? 0;
+              const pct = Math.min(100, Math.round((aqi / 300) * 100));
+              return (
+                <div key={g.ground_id} className="bento-ground-card">
+                  <div className="bento-ground-top">
+                    <div>
+                      <div className="bento-ground-title">{g.ground_name}</div>
+                      <div className="bento-ground-sub">
+                        {g.college_distance_km} km away · Station {g.station?.distance_km ?? "—"} km
+                      </div>
+                    </div>
+                    <Badge trust={g.trust} />
+                  </div>
+                  <div className="pill-meter-row">
+                    <div className="pill-meter-labels">
+                      <span>Predicted AQI: {aqi}</span>
+                      <span>{aqiCategory(aqi)}</span>
+                    </div>
+                    <div className="pill-meter-track">
+                      <div
+                        className="pill-meter-fill"
+                        style={{ width: `${pct}%`, background: aqiColor(aqi) }}
+                      />
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
           <div className="scroll">
             <table>
               <thead>
@@ -941,7 +1226,7 @@ export default function App() {
       )}
 
       {data && (
-        <section className="card forecast-section">
+        <section className="card forecast-section" id = "timeline">
           <h2 className="card-title">Hourly Forecast Timeline</h2>
           {data.grounds.map((g) => {
             const forecast = g.hourly_forecast ?? [];
@@ -955,47 +1240,93 @@ export default function App() {
                 {forecast.length === 0 ? (
                   <p className="hint-text">No hourly forecast available.</p>
                 ) : (
-                  <div className="forecast-strip">
-                    {forecast.map((h) => {
-                      const isBest = h.score === topScore;
-                      const color = aqiColor(h.predicted_aqi);
-                      const overLimit = h.predicted_aqi > PRACTICE_MODES[practiceMode].cautionMax;
-                      const barWidth = Math.min(
-                        100,
-                        Math.round((h.predicted_aqi / 300) * 100)
-                      );
-                      return (
-                        <div
-                          key={h.hour}
-                          className={`hour-pill ${isBest ? "is-best" : ""} ${overLimit ? "over-limit" : ""}`}
-                        >
-                          <div className="hour-time-row">
-                            <span>{shortTime(h.hour)}</span>
-                            {isBest && <span className="best-dot">Best</span>}
+                  <>
+                    <div className="forecast-strip">
+                      {forecast.map((h) => {
+                        const isBest = h.score === topScore;
+                        const color = aqiColor(h.predicted_aqi);
+                        const overLimit = h.predicted_aqi > PRACTICE_MODES[practiceMode].cautionMax;
+                        const barWidth = Math.min(
+                          100,
+                          Math.round((h.predicted_aqi / 300) * 100)
+                        );
+                        return (
+                          <div
+                            key={h.hour}
+                            className={`hour-pill ${isBest ? "is-best" : ""} ${overLimit ? "over-limit" : ""}`}
+                          >
+                            <div className="hour-time-row">
+                              <span>{shortTime(h.hour)}</span>
+                              {isBest && <span className="best-dot">Best</span>}
+                            </div>
+                            <div className="hour-aqi" style={{ color }}>
+                              {h.predicted_aqi}
+                            </div>
+                            <div className="hour-bar-track">
+                              <div
+                                className="hour-bar-fill"
+                                style={{
+                                  width: `${barWidth}%`,
+                                  background: color,
+                                }}
+                              />
+                            </div>
+                            <div className="hour-meta">
+                              <span>{h.temp_c}°C</span>
+                              <span>{h.wind_kmh} km/h</span>
+                            </div>
+                            {(h.rain_pct != null || h.humidity_pct != null) && (
+                              <div className="hour-weather-sub">
+                                {h.rain_pct != null && (
+                                  <span className={h.rain_pct >= 30 ? "rain-warn" : ""}>
+                                    💧 {h.rain_pct}%
+                                  </span>
+                                )}
+                                {h.humidity_pct != null && <span>RH {h.humidity_pct}%</span>}
+                              </div>
+                            )}
+                            {overLimit && (
+                              <span className="limit-tag">Above {PRACTICE_MODES[practiceMode].label} limit</span>
+                            )}
                           </div>
-                          <div className="hour-aqi" style={{ color }}>
-                            {h.predicted_aqi}
-                          </div>
-                          <div className="hour-bar-track">
-                            <div
-                              className="hour-bar-fill"
-                              style={{
-                                width: `${barWidth}%`,
-                                background: color,
-                              }}
-                            />
-                          </div>
-                          <div className="hour-meta">
-                            <span>{h.temp_c}°C</span>
-                            <span>{h.wind_kmh} km/h</span>
-                          </div>
-                          {overLimit && (
-                            <span className="limit-tag">Above {PRACTICE_MODES[practiceMode].label} limit</span>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </section>
+      )}
+      {data && (
+        <section className="charts-bento-grid" id = "charts">
+          {/* Card 1: Full-width or 1/2-width Ground Comparison Bar Chart */}
+          <div className="card chart-card chart-card-full">
+            <h2 className="card-title">Ground Comparison Chart</h2>
+            <GroundComparisonBars
+              grounds={data.grounds}
+              limitAqi={PRACTICE_MODES[practiceMode].cautionMax}
+              modeLabel={PRACTICE_MODES[practiceMode].label}
+            />
+          </div>
+
+          {/* Cards 2+: Two grounds per row (Line Chart + Wind Bars together) */}
+          {data.grounds.map((g) => {
+            const forecast = g.hourly_forecast ?? [];
+            return (
+              <div key={g.ground_id} className="card chart-card">
+                <div className="forecast-ground-header">
+                  <span className="forecast-ground-name">{g.ground_name}</span>
+                  <Badge trust={g.trust} />
+                </div>
+                {forecast.length === 0 ? (
+                  <p className="hint-text">No forecast data available.</p>
+                ) : (
+                  <>
+                    <ForecastLineChart forecast={forecast} />
+                    <WindMiniBars forecast={forecast} />
+                  </>
                 )}
               </div>
             );
