@@ -1,0 +1,1338 @@
+import { useEffect, useState } from "react";
+import mockData from "./mockData.json";
+import MapView from "./MapView.jsx";
+
+const API_URL = import.meta.env.VITE_PLANNER_URL;
+
+const time = (iso) =>
+  iso
+    ? new Date(iso).toLocaleString("en-IN", {
+      timeZone: "Asia/Kolkata",
+      day: "numeric",
+      month: "short",
+      hour: "numeric",
+      minute: "2-digit",
+    })
+    : "—";
+
+const shortTime = (iso) =>
+  iso
+    ? new Date(iso).toLocaleTimeString("en-IN", {
+      timeZone: "Asia/Kolkata",
+      hour: "numeric",
+      minute: "2-digit",
+    })
+    : "—";
+
+function age(iso) {
+  if (!iso) return "No reading";
+  const m = Math.max(0, Math.round((Date.now() - new Date(iso)) / 60000));
+  return m < 60 ? `${m} min ago` : `${Math.floor(m / 60)} h ${m % 60} min ago`;
+}
+
+const aqiColor = (aqi) => {
+  if (aqi <= 50) return "#16a34a";
+  if (aqi <= 100) return "#65a30d";
+  if (aqi <= 200) return "#d97706";
+  if (aqi <= 300) return "#ea580c";
+  return "#dc2626";
+};
+
+const aqiCategory = (aqi) => {
+  if (aqi <= 50) return "Good";
+  if (aqi <= 100) return "Satisfactory";
+  if (aqi <= 200) return "Moderate";
+  if (aqi <= 300) return "Poor";
+  return "Very Poor";
+};
+
+// Haversine distance in km (used in sample mode)
+function distanceKm(lat1, lon1, lat2, lon2) {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos((lat1 * Math.PI) / 180) *
+    Math.cos((lat2 * Math.PI) / 180) *
+    Math.sin(dLon / 2) ** 2;
+  return Number((R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))).toFixed(1));
+}
+
+const Badge = ({ trust }) => (
+  <span className={`badge ${trust}`}>
+    {trust === "Low" ? "Low / Rough estimate" : trust}
+  </span>
+);
+
+// Search helper with optional local bias around a lat/lon
+async function searchPlaces(query, biasLat = null, biasLon = null) {
+  let url = `https://nominatim.openstreetmap.org/search?format=json&limit=5&countrycodes=in&q=${encodeURIComponent(
+    query
+  )}`;
+  if (biasLat != null && biasLon != null) {
+    const delta = 0.45; // ~50 km box around college
+    const left = biasLon - delta;
+    const right = biasLon + delta;
+    const top = biasLat + delta;
+    const bottom = biasLat - delta;
+    url += `&viewbox=${left},${top},${right},${bottom}&bounded=0`;
+  }
+  const res = await fetch(url);
+  if (!res.ok) throw new Error("Location search failed.");
+  return res.json();
+}
+
+// Reverse-geocode lat/lon to a readable place name for Current Location
+async function reverseGeocode(lat, lon) {
+  try {
+    const res = await fetch(
+      `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lon}`
+    );
+    if (!res.ok) return "Current Location";
+    const json = await res.json();
+    const parts = [
+      json.address?.college ||
+      json.address?.university ||
+      json.address?.suburb ||
+      json.address?.neighbourhood ||
+      json.address?.road,
+      json.address?.city || json.address?.town || json.address?.state_district,
+    ].filter(Boolean);
+    return parts.length > 0 ? parts.join(", ") : "Current Location";
+  } catch {
+    return "Current Location";
+  }
+}
+
+// Builds sample comparison + forecast data for whatever grounds the user added
+function buildSampleData(college, grounds, hours) {
+  const today = new Date();
+  const mappedGrounds = grounds.map((g, idx) => {
+    const existing = mockData.grounds.find((m) => m.ground_id === g.ground_id);
+    if (existing) {
+      return {
+        ...existing,
+        ground_name: g.ground_name,
+        lat: g.lat,
+        lon: g.lon,
+        college_distance_km: distanceKm(college.lat, college.lon, g.lat, g.lon),
+        hourly_forecast: (existing.hourly_forecast ?? []).map((item, i) => ({
+          ...item,
+          rain_pct: item.rain_pct ?? (i === 2 ? 35 : 5),
+          humidity_pct: item.humidity_pct ?? 48 + i * 4,
+        })),
+      };
+    }
+
+    const colDist = distanceKm(college.lat, college.lon, g.lat, g.lon);
+    const stationDist = Number((1.2 + (idx % 4) * 2.1).toFixed(1));
+    const trust = stationDist <= 3 ? "High" : stationDist <= 6 ? "Medium" : "Low";
+    const baseAqi = 115 + (idx * 17) % 60;
+
+    const hourly = [];
+    for (let h = hours.start; h < hours.end; h++) {
+      const dt = new Date(today);
+      dt.setHours(h, 0, 0, 0);
+      const offset = h === Math.floor((hours.start + hours.end) / 2) ? -14 : (h % 3) * 8;
+      const predictedAqi = Math.max(45, baseAqi + offset);
+      hourly.push({
+        hour: dt.toISOString(),
+        model_pm25: Number((predictedAqi * 0.45).toFixed(1)),
+        corrected_pm25: Number((predictedAqi * 0.48).toFixed(1)),
+        predicted_aqi: predictedAqi,
+        temp_c: Number((26.5 - (h - hours.start) * 0.6).toFixed(1)),
+        wind_kmh: Number((10.5 + (h === hours.start + 1 ? 3.5 : 0.8)).toFixed(1)),
+        rain_pct: h === hours.start + 2 ? 35 : 5,
+        humidity_pct: Math.round(48 + (h - hours.start) * 4),
+        score: Number((100 - predictedAqi * 0.2 - stationDist * 1.5).toFixed(1)),
+      });
+    }
+
+    return {
+      ground_id: g.ground_id,
+      ground_name: g.ground_name,
+      lat: g.lat,
+      lon: g.lon,
+      college_distance_km: colDist,
+      station: {
+        station_id: `sample-${idx + 1}`,
+        station_name: `Nearby Sample Station ${idx + 1}`,
+        lat: Number((g.lat + 0.008).toFixed(4)),
+        lon: Number((g.lon + 0.008).toFixed(4)),
+        distance_km: stationDist,
+        pm25: Number((baseAqi * 0.52).toFixed(1)),
+        aqi: baseAqi + 12,
+        aqi_category: aqiCategory(baseAqi + 12),
+        last_reported: new Date(Date.now() - (25 + idx * 45) * 60000).toISOString(),
+        age_minutes: 25 + idx * 45,
+      },
+      trust,
+      trust_reason:
+        trust === "High"
+          ? `Sample station within ${stationDist} km and recently reported`
+          : trust === "Medium"
+            ? `Sample station is ${stationDist} km away`
+            : `Rough estimate: sample station is ${stationDist} km away`,
+      hourly_forecast: hourly,
+    };
+  });
+
+  // Pick best ground/hour across all added grounds
+  let bestPick = null;
+  let bestScore = -Infinity;
+  mappedGrounds.forEach((g) => {
+    (g.hourly_forecast ?? []).forEach((h) => {
+      if (h.score > bestScore) {
+        bestScore = h.score;
+        bestPick = {
+          ground_id: g.ground_id,
+          ground_name: g.ground_name,
+          recommended_hour: h.hour,
+          predicted_aqi: h.predicted_aqi,
+          aqi_category: aqiCategory(h.predicted_aqi),
+          trust: g.trust,
+          note: `${g.trust_reason}. Calculated from sample preview data for your selected grounds.`,
+        };
+      }
+    });
+  });
+
+  return {
+    generated_at: new Date().toISOString(),
+    best_pick: bestPick,
+    grounds: mappedGrounds,
+  };
+}
+
+const PRACTICE_MODES = {
+  match: {
+    label: "Full Match / High Intensity",
+    sub: "Safe ≤ 100 · Caution ≤ 150",
+    goodMax: 100,
+    cautionMax: 150,
+  },
+  nets: {
+    label: "Light Nets / Fielding",
+    sub: "Safe ≤ 150 · Caution ≤ 200",
+    goodMax: 150,
+    cautionMax: 200,
+  },
+};
+
+function getSafetyVerdict(aqi, modeKey) {
+  const mode = PRACTICE_MODES[modeKey];
+  if (aqi <= mode.goodMax) {
+    return { level: "good", text: "Good to go for this session" };
+  }
+  if (aqi <= mode.cautionMax) {
+    return {
+      level: "caution",
+      text: "Caution: add breaks & limit heavy sprinting",
+    };
+  }
+  return {
+    level: "avoid",
+    text: "High smog: consider shorter indoor drills or rescheduling",
+  };
+}
+
+// 1. Circular AQI Arc Gauge (BreatheairMind style)
+function AqiGauge({ aqi, category }) {
+  const pct = Math.min(1, Math.max(0.04, aqi / 300));
+  const arcLen = 188.5; // Semi-circle circumference for r=60
+  const dashOffset = arcLen * (1 - pct);
+  const strokeColor = aqiColor(aqi);
+
+  return (
+    <div className="gauge-wrap">
+      <svg className="gauge-svg" viewBox="0 0 150 90">
+        <path
+          d="M 15 75 A 60 60 0 0 1 135 75"
+          fill="none"
+          stroke="rgba(255,255,255,0.22)"
+          strokeWidth="12"
+          strokeLinecap="round"
+        />
+        <path
+          d="M 15 75 A 60 60 0 0 1 135 75"
+          fill="none"
+          stroke={strokeColor}
+          strokeWidth="12"
+          strokeLinecap="round"
+          strokeDasharray={arcLen}
+          strokeDashoffset={dashOffset}
+          style={{ transition: "stroke-dashoffset 0.6s ease" }}
+        />
+      </svg>
+      <div className="gauge-text">
+        <div className="gauge-value">{aqi}</div>
+        <div className="gauge-label">{category}</div>
+      </div>
+    </div>
+  );
+}
+
+// 2. Smooth SVG Hourly Forecast Line Chart
+function ForecastLineChart({ forecast }) {
+  if (!forecast || forecast.length === 0) return null;
+  const w = 520;
+  const h = 140;
+  const padX = 32;
+  const padY = 24;
+  const maxAqi = Math.max(...forecast.map((d) => d.predicted_aqi), 150);
+  const minAqi = Math.min(...forecast.map((d) => d.predicted_aqi), 40);
+  const range = Math.max(10, maxAqi - minAqi);
+
+  const pts = forecast.map((d, i) => {
+    const x =
+      forecast.length === 1
+        ? w / 2
+        : padX + (i / (forecast.length - 1)) * (w - padX * 2);
+    const y = h - padY - ((d.predicted_aqi - minAqi) / range) * (h - padY * 2);
+    return { ...d, x, y };
+  });
+
+  const linePath = pts.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x} ${p.y}`).join(" ");
+  const areaPath = `${linePath} L ${pts[pts.length - 1].x} ${h - padY} L ${pts[0].x} ${h - padY} Z`;
+
+  return (
+    <div className="svg-chart-wrap">
+      <svg className="svg-chart" viewBox={`0 0 ${w} ${h}`}>
+        <defs>
+          <linearGradient id="aqiAreaGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#0f766e" stopOpacity="0.28" />
+            <stop offset="100%" stopColor="#0f766e" stopOpacity="0.02" />
+          </linearGradient>
+        </defs>
+        <path d={areaPath} fill="url(#aqiAreaGrad)" />
+        <path d={linePath} fill="none" stroke="#0f766e" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+        {pts.map((p) => (
+          <g key={p.hour}>
+            <circle cx={p.x} cy={p.y} r="5" fill="#fff" stroke={aqiColor(p.predicted_aqi)} strokeWidth="3" />
+            <text x={p.x} y={p.y - 10} textAnchor="middle" fontSize="11" fontWeight="700" fill="#0f172a">
+              {p.predicted_aqi}
+            </text>
+            <text x={p.x} y={h - 6} textAnchor="middle" fontSize="10" fontWeight="600" fill="#64748b">
+              {shortTime(p.hour)}
+            </text>
+          </g>
+        ))}
+      </svg>
+    </div>
+  );
+}
+
+// 3. Ground Comparison Bar Chart (side-by-side with Practice Intensity limit line)
+function GroundComparisonBars({ grounds, limitAqi, modeLabel }) {
+  if (!grounds || grounds.length === 0) return null;
+  const rows = grounds.map((g) => {
+    const top = [...(g.hourly_forecast ?? [])].sort((a, b) => b.score - a.score)[0];
+    return {
+      id: g.ground_id,
+      name: g.ground_name.length > 16 ? g.ground_name.slice(0, 15) + "…" : g.ground_name,
+      aqi: top?.predicted_aqi ?? 0,
+    };
+  });
+
+  const w = 560;
+  const h = 160;
+  const padL = 36;
+  const padR = 16;
+  const padT = 22;
+  const padB = 34;
+  const chartH = h - padT - padB;
+  const maxVal = Math.max(limitAqi + 30, ...rows.map((r) => r.aqi), 150);
+
+  const yFor = (val) => padT + chartH - (val / maxVal) * chartH;
+  const slotW = (w - padL - padR) / rows.length;
+  const barW = Math.min(48, slotW * 0.55);
+  const limitY = yFor(limitAqi);
+
+  return (
+    <div className="comp-bar-card">
+      <div className="comp-bar-title">
+        <span>Best AQI by Ground</span>
+        <span style={{ color: "#dc2626", fontWeight: 600 }}>
+          — — {modeLabel} Limit ({limitAqi})
+        </span>
+      </div>
+      <svg className="comp-bar-svg" viewBox={`0 0 ${w} ${h}`}>
+        {/* Baseline */}
+        <line x1={padL} y1={padT + chartH} x2={w - padR} y2={padT + chartH} stroke="#cbd5e1" strokeWidth="1" />
+
+        {/* Safety limit dashed line */}
+        <line
+          x1={padL}
+          y1={limitY}
+          x2={w - padR}
+          y2={limitY}
+          stroke="#dc2626"
+          strokeWidth="1.5"
+          strokeDasharray="5 4"
+        />
+        <text x={padL - 6} y={limitY + 3} textAnchor="end" fontSize="9" fontWeight="700" fill="#dc2626">
+          {limitAqi}
+        </text>
+
+        {/* Ground bars */}
+        {rows.map((r, i) => {
+          const cx = padL + i * slotW + slotW / 2;
+          const x = cx - barW / 2;
+          const y = yFor(r.aqi);
+          const bh = Math.max(4, padT + chartH - y);
+          return (
+            <g key={r.id}>
+              <rect x={x} y={y} width={barW} height={bh} rx="6" fill={aqiColor(r.aqi)} />
+              <text x={cx} y={y - 6} textAnchor="middle" fontSize="11" fontWeight="800" fill="#0f172a">
+                {r.aqi}
+              </text>
+              <text x={cx} y={h - 12} textAnchor="middle" fontSize="10" fontWeight="600" fill="#334155">
+                {r.name}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+
+// 4. Wind Speed Mini Bars (km/h per hour)
+function WindMiniBars({ forecast }) {
+  if (!forecast || forecast.length === 0) return null;
+  const maxWind = Math.max(...forecast.map((d) => d.wind_kmh ?? 0), 15);
+
+  return (
+    <div className="wind-bars-wrap">
+      <div className="wind-bars-label">Hourly Wind Speed (km/h)</div>
+      <div className="wind-bars-grid">
+        {forecast.map((d) => {
+          const pct = Math.max(12, Math.round(((d.wind_kmh ?? 0) / maxWind) * 100));
+          return (
+            <div key={d.hour} className="wind-bar-col">
+              <span className="wind-bar-val">{d.wind_kmh}</span>
+              <div className="wind-bar-fill" style={{ height: `${pct}%` }} />
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+export default function App() {
+  const [college, setCollege] = useState({
+    name: "Saurashtra University, Rajkot",
+    lat: 22.2904,
+    lon: 70.7429,
+  });
+  const [grounds, setGrounds] = useState(
+    mockData.grounds.map(({ ground_id, ground_name, lat, lon }) => ({
+      ground_id,
+      ground_name,
+      lat,
+      lon,
+    }))
+  );
+
+  // Search states
+  const [collegeQuery, setCollegeQuery] = useState("");
+  const [collegeResults, setCollegeResults] = useState([]);
+  const [collegeSearching, setCollegeSearching] = useState(false);
+
+  const [newName, setNewName] = useState("");
+  const [groundResults, setGroundResults] = useState([]);
+  const [groundSearching, setGroundSearching] = useState(false);
+
+  const [locating, setLocating] = useState(false);
+  const [hours, setHours] = useState({ start: 14, end: 18 });
+  const [maxKm, setMaxKm] = useState(10);
+  const [practiceMode, setPracticeMode] = useState("match");
+  const [copied, setCopied] = useState(false);
+  const [data, setData] = useState(null);
+  const [message, setMessage] = useState("");
+  const [loading, setLoading] = useState(false);
+
+  // 1. College Search
+  async function handleCollegeSearch(e) {
+    e?.preventDefault();
+    if (!collegeQuery.trim()) return;
+    setCollegeSearching(true);
+    setMessage("");
+    try {
+      const results = await searchPlaces(collegeQuery.trim());
+      setCollegeResults(results);
+      if (results.length === 0) {
+        setMessage("No college found. Try adding the city name, or use Current Location.");
+      }
+    } catch (err) {
+      setMessage(`College search error: ${err.message}`);
+    } finally {
+      setCollegeSearching(false);
+    }
+  }
+
+  function selectCollege(place) {
+    setCollege({
+      name: place.name || place.display_name.split(",")[0],
+      lat: Number(Number(place.lat).toFixed(4)),
+      lon: Number(Number(place.lon).toFixed(4)),
+    });
+    setCollegeResults([]);
+    setCollegeQuery("");
+    setData(null);
+    setMessage("");
+  }
+
+  // 2. College Fallback: Browser Current Location (now updates the name too!)
+  function useCurrentLocation() {
+    if (!navigator.geolocation) {
+      return setMessage("Geolocation is not supported by your browser.");
+    }
+    setLocating(true);
+    setMessage("");
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        const lat = Number(pos.coords.latitude.toFixed(4));
+        const lon = Number(pos.coords.longitude.toFixed(4));
+        const resolvedName = await reverseGeocode(lat, lon);
+        setCollege({ name: resolvedName, lat, lon });
+        setCollegeResults([]);
+        setCollegeQuery("");
+        setLocating(false);
+        setData(null);
+      },
+      () => {
+        setLocating(false);
+        setMessage(
+          "Could not get your location. Please allow location access or use the search bar."
+        );
+      }
+    );
+  }
+
+  // 3. Ground Search (now biased near your selected college!)
+  async function handleGroundSearch(e) {
+    e?.preventDefault();
+    if (!newName.trim()) return;
+    if (grounds.length >= 5) {
+      return setMessage("You can compare up to 5 grounds.");
+    }
+    setGroundSearching(true);
+    setMessage("");
+    try {
+      const results = await searchPlaces(
+        newName.trim(),
+        college.lat,
+        college.lon
+      );
+      setGroundResults(results);
+      if (results.length === 0) {
+        setMessage(
+          "Ground not found in search. You can still click its spot on the map to add it."
+        );
+      }
+    } catch (err) {
+      setMessage(`Ground search error: ${err.message}`);
+    } finally {
+      setGroundSearching(false);
+    }
+  }
+
+  function selectGround(place) {
+    if (grounds.length >= 5) {
+      return setMessage("You can compare up to 5 grounds.");
+    }
+    const label = place.name || place.display_name.split(",")[0];
+    setGrounds([
+      ...grounds,
+      {
+        ground_id: `ground-${Date.now()}`,
+        ground_name: label,
+        lat: Number(Number(place.lat).toFixed(4)),
+        lon: Number(Number(place.lon).toFixed(4)),
+      },
+    ]);
+    setGroundResults([]);
+    setNewName("");
+    setData(null);
+    setMessage("");
+  }
+
+  // 4. Ground Fallback: Click Map
+  function addGround(lat, lon) {
+    if (!newName.trim()) {
+      return setMessage("Type the ground name first, then click the map.");
+    }
+    if (grounds.length >= 5) {
+      return setMessage("You can compare up to 5 grounds.");
+    }
+    setGrounds([
+      ...grounds,
+      {
+        ground_id: `ground-${Date.now()}`,
+        ground_name: newName.trim(),
+        lat,
+        lon,
+      },
+    ]);
+    setNewName("");
+    setGroundResults([]);
+    setMessage("");
+    setData(null);
+  }
+
+  function moveGround(groundId, lat, lon) {
+    setGrounds((prev) =>
+      prev.map((g) => (g.ground_id === groundId ? { ...g, lat, lon } : g))
+    );
+    setData(null);
+    setMessage("Ground pin moved. Click 'Find best window' to refresh distances.");
+  }
+
+  async function copyPlan() {
+    if (!best) return;
+    const verdict = getSafetyVerdict(best.predicted_aqi, practiceMode);
+    const modeLabel = PRACTICE_MODES[practiceMode].label;
+    const summary = [
+      `🏏 Cricket Practice Plan (Clear Air Window)`,
+      `📍 Ground: ${best.ground_name}`,
+      `🕒 Time: ${time(best.recommended_hour)}`,
+      `💨 Predicted AQI: ${best.predicted_aqi} (${best.aqi_category})`,
+      `🛡️ Data Trust: ${best.trust}`,
+      `🏃 Mode: ${modeLabel} — ${verdict.text}`,
+      winnerGround ? `🚗 Distance from college: ${winnerGround.college_distance_km} km` : "",
+      best.note ? `ℹ️ ${best.note}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    try {
+      await navigator.clipboard.writeText(summary);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setMessage("Could not copy automatically. Please copy from the banner.");
+    }
+  }
+
+  async function findWindow() {
+    if (!grounds.length) return setMessage("Add at least one ground.");
+    if (hours.start >= hours.end) {
+      return setMessage("End hour must be after start hour.");
+    }
+    setMessage("");
+    setData(null);
+    if (!API_URL) {
+      setData(buildSampleData(college, grounds, hours));
+      return setMessage(
+        "SAMPLE preview: showing simulated readings for your selected grounds until the backend API URL is connected."
+      );
+    }
+    setLoading(true);
+    try {
+      const res = await fetch(API_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          college_name: college.name,
+          college_lat: college.lat,
+          college_lon: college.lon,
+          max_travel_km: maxKm,
+          window_start_hour: hours.start,
+          window_end_hour: hours.end,
+          grounds,
+        }),
+      });
+      if (!res.ok) throw new Error(`Server returned ${res.status}`);
+      const json = await res.json();
+      if (!json.grounds) throw new Error(json.message || "Unexpected response");
+      setData(json);
+    } catch (err) {
+      setMessage(`Could not get results: ${err.message}`);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!data || !API_URL) return;
+    const id = setInterval(() => {
+      findWindow();
+    }, 5 * 60 * 1000);
+    return () => clearInterval(id);
+  }, [data, API_URL]);
+
+  const best = data?.best_pick;
+
+  // Find the full winner and runner-up ground objects for the "Why we picked this" comparison
+  const winnerGround = best
+    ? data?.grounds?.find((g) => g.ground_id === best.ground_id)
+    : null;
+
+  const runnerUpGround = best
+    ? [...(data?.grounds ?? [])]
+      .filter((g) => g.ground_id !== best.ground_id)
+      .sort((a, b) => {
+        const topA = Math.max(...(a.hourly_forecast ?? []).map((h) => h.score ?? 0), -1);
+        const topB = Math.max(...(b.hourly_forecast ?? []).map((h) => h.score ?? 0), -1);
+        return topB - topA;
+      })[0]
+    : null;
+
+  const runnerUpTop = runnerUpGround
+    ? [...(runnerUpGround.hourly_forecast ?? [])].sort((a, b) => b.score - a.score)[0]
+    : null;
+
+  return (
+    <main>
+      <header className="app-header glass-nav">
+        <div className="brand-group">
+          <div className="brand-icon" aria-hidden="true">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M17.7 7.7a2.5 2.5 0 1 1 1.8 4.3H2" />
+              <path d="M9.6 4.6A2 2 0 1 1 11 8H2" />
+              <path d="M12.6 19.4A2 2 0 1 0 14 16H2" />
+            </svg>
+          </div>
+          <div>
+            <div className="brand-title-row">
+              <h1>Clear Air Window</h1>
+              <span className="brand-chip">Cricket Planner</span>
+            </div>
+            <p className="brand-sub">Real-time air quality & ground scheduling</p>
+          </div>
+        </div>
+
+        <nav className="nav-pills" aria-label="Jump to section">
+          {data && <a href="#comparison">Comparison</a>}
+          {data && <a href="#timeline">Timeline</a>}
+          {data && <a href="#charts">Charts</a>}
+        </nav>
+
+        <div className="header-meta">
+          {data?.generated_at && (
+            <>
+              <span className="freshness-pill">
+                <i className={`live-dot ${best?.trust === "Low" ? "stale" : ""}`} />
+                {API_URL ? "Live" : "Sample"} · {shortTime(data.generated_at)}
+              </span>
+              <button
+                type="button"
+                className="btn-secondary btn-refresh"
+                onClick={findWindow}
+                disabled={loading}
+              >
+                {loading ? "…" : "Refresh"}
+              </button>
+            </>
+          )}
+        </div>
+      </header>
+
+      {best && (
+        <section className="card best-card">
+          <div className="best-card-main">
+            <div>
+              <p className="best-card-label">Best Practice Window</p>
+              <h2>{best.ground_name}</h2>
+              <p className="best-card-meta">
+                Recommended: <strong>{time(best.recommended_hour)}</strong>{" "}
+                &nbsp;·&nbsp; <Badge trust={best.trust} />
+              </p>
+              <p className="best-card-note">{best.note}</p>
+              {(() => {
+                const v = getSafetyVerdict(best.predicted_aqi, practiceMode);
+                return (
+                  <span className={`safety-verdict ${v.level}`}>
+                    {v.text}
+                  </span>
+                );
+              })()}
+              <div className="best-card-actions">
+                <button
+                  type="button"
+                  className={`btn-copy-plan ${copied ? "copied" : ""}`}
+                  onClick={copyPlan}
+                >
+                  {copied ? "✓ Copied for WhatsApp!" : "Copy Practice Plan"}
+                </button>
+              </div>
+            </div>
+            <AqiGauge aqi={best.predicted_aqi} category={best.aqi_category} />
+          </div>
+
+          {winnerGround && runnerUpGround && (
+            <details className="why-expander">
+              <summary>Show why we picked this over {runnerUpGround.ground_name}</summary>
+              <div className="why-grid">
+                <div className="why-box winner">
+                  <div className="why-box-tag">#1 Recommended Pick</div>
+                  <div className="why-box-name">{winnerGround.ground_name}</div>
+                  <div className="why-stats">
+                    <span>
+                      Best AQI: <strong>{best.predicted_aqi}</strong>
+                    </span>
+                    <span>
+                      Travel: <strong>{winnerGround.college_distance_km} km</strong>
+                    </span>
+                    <span>
+                      Station: <strong>{winnerGround.station?.distance_km ?? "—"} km away</strong>
+                    </span>
+                    <span>
+                      Trust: <strong>{winnerGround.trust}</strong>
+                    </span>
+                  </div>
+                </div>
+
+                <div className="why-box">
+                  <div className="why-box-tag">#2 Runner-Up</div>
+                  <div className="why-box-name">{runnerUpGround.ground_name}</div>
+                  <div className="why-stats">
+                    <span>
+                      Best AQI: <strong>{runnerUpTop?.predicted_aqi ?? "—"}</strong>
+                    </span>
+                    <span>
+                      Travel: <strong>{runnerUpGround.college_distance_km} km</strong>
+                    </span>
+                    <span>
+                      Station: <strong>{runnerUpGround.station?.distance_km ?? "—"} km away</strong>
+                    </span>
+                    <span>
+                      Trust: <strong>{runnerUpGround.trust}</strong>
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </details>
+          )}
+        </section>
+      )}
+
+      {best && winnerGround && (
+        <section className="kpi-strip">
+          <div className="kpi-tile">
+            <span className="kpi-label">Winning AQI</span>
+            <span className="kpi-value" style={{ color: aqiColor(best.predicted_aqi) }}>
+              {best.predicted_aqi}
+            </span>
+            <span className="kpi-sub">{best.aqi_category}</span>
+          </div>
+          <div className="kpi-tile">
+            <span className="kpi-label">Station PM2.5</span>
+            <span className="kpi-value">
+              {winnerGround.station?.pm25 ?? "—"} <small style={{ fontSize: "0.75rem" }}>µg/m³</small>
+            </span>
+            <span className="kpi-sub">{winnerGround.station?.distance_km ?? "—"} km from ground</span>
+          </div>
+          <div className="kpi-tile">
+            <span className="kpi-label">Station Freshness</span>
+            <span className="kpi-value">{age(winnerGround.station?.reported_at || winnerGround.station?.last_reported)}</span>
+            <span className="kpi-sub">{winnerGround.trust} trust reading</span>
+          </div>
+          <div className="kpi-tile">
+            <span className="kpi-label">Travel Distance</span>
+            <span className="kpi-value">{winnerGround.college_distance_km} km</span>
+            <span className="kpi-sub">From {college.name.split(",")[0]}</span>
+          </div>
+        </section>
+      )}
+
+      <div className="workspace-grid">
+        <section className="card">
+          <h2 className="card-title">Search Parameters</h2>
+          <div className="form-grid">
+            {/* College Search + Current Location Fallback */}
+            <div className="full-width">
+              <label>Search College / Campus</label>
+              <form className="search-row" onSubmit={handleCollegeSearch}>
+                <input
+                  placeholder="e.g. SVNIT Surat"
+                  value={collegeQuery}
+                  onChange={(e) => setCollegeQuery(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="btn-secondary"
+                  disabled={collegeSearching}
+                >
+                  {collegeSearching ? "…" : "Search"}
+                </button>
+              </form>
+
+              {collegeResults.length > 0 && (
+                <ul className="search-results">
+                  {collegeResults.map((place) => (
+                    <li key={place.place_id}>
+                      <button
+                        type="button"
+                        className="search-result-item"
+                        onClick={() => selectCollege(place)}
+                      >
+                        <strong>
+                          {place.name || place.display_name.split(",")[0]}
+                        </strong>
+                        <span className="search-result-sub">
+                          {place.display_name}
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              <button
+                type="button"
+                className="btn-secondary btn-location"
+                onClick={useCurrentLocation}
+                disabled={locating}
+              >
+                {locating ? "Locating…" : "Use My Current Location"}
+              </button>
+
+              <p className="hint-text" style={{ marginTop: 6 }}>
+                Selected: <strong>{college.name}</strong> ({college.lat},{" "}
+                {college.lon})
+              </p>
+
+              <details className="advanced-coords">
+                <summary>Edit coordinates manually</summary>
+                <div className="advanced-coords-grid">
+                  {["lat", "lon"].map((k) => (
+                    <label key={k}>
+                      {k.toUpperCase()}
+                      <input
+                        type="number"
+                        step="0.0001"
+                        value={college[k]}
+                        onChange={(e) =>
+                          setCollege({
+                            ...college,
+                            [k]: Number(e.target.value),
+                          })
+                        }
+                      />
+                    </label>
+                  ))}
+                </div>
+              </details>
+            </div>
+
+            <label>
+              From Hour (0–23)
+              <input
+                type="number"
+                min="0"
+                max="23"
+                value={hours.start}
+                onChange={(e) =>
+                  setHours({ ...hours, start: Number(e.target.value) })
+                }
+              />
+            </label>
+
+            <label>
+              To Hour (0–23)
+              <input
+                type="number"
+                min="0"
+                max="23"
+                value={hours.end}
+                onChange={(e) =>
+                  setHours({ ...hours, end: Number(e.target.value) })
+                }
+              />
+            </label>
+
+            <label className="full-width">
+              Max Travel Distance (km)
+              <input
+                type="number"
+                min="1"
+                value={maxKm}
+                onChange={(e) => setMaxKm(Number(e.target.value))}
+              />
+            </label>
+
+            <div className="full-width">
+              <label>Practice Intensity</label>
+              <div className="mode-toggle" role="group" aria-label="Practice Intensity">
+                {Object.entries(PRACTICE_MODES).map(([key, cfg]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    className={`mode-btn ${practiceMode === key ? "active" : ""}`}
+                    onClick={() => setPracticeMode(key)}
+                  >
+                    {cfg.label}
+                    <small>{cfg.sub}</small>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Ground Search + Map Click Fallback */}
+            <div className="full-width">
+              <label>Add Cricket Ground</label>
+              <form className="search-row" onSubmit={handleGroundSearch}>
+                <input
+                  placeholder="e.g. Lalbhai Contractor Stadium"
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="btn-secondary"
+                  disabled={groundSearching}
+                >
+                  {groundSearching ? "…" : "Search"}
+                </button>
+              </form>
+              <span className="hint-text">
+                Searches near your selected college. Or click anywhere on the
+                map to pin this name manually.
+              </span>
+
+              {groundResults.length > 0 && (
+                <ul className="search-results">
+                  {groundResults.map((place) => (
+                    <li key={place.place_id}>
+                      <button
+                        type="button"
+                        className="search-result-item"
+                        onClick={() => selectGround(place)}
+                      >
+                        <strong>
+                          {place.name || place.display_name.split(",")[0]}
+                        </strong>
+                        <span className="search-result-sub">
+                          {place.display_name}
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+
+          <div className="grounds-section">
+            <h3 className="card-title" style={{ marginBottom: 4 }}>
+              Grounds to Compare ({grounds.length}/5)
+            </h3>
+            {grounds.length === 0 ? (
+              <p className="hint-text">No grounds added yet.</p>
+            ) : (
+              <ul className="grounds-list">
+                {grounds.map((g) => (
+                  <li key={g.ground_id} className="ground-chip">
+                    <span>{g.ground_name}</span>
+                    <button
+                      className="chip-remove"
+                      title={`Remove ${g.ground_name}`}
+                      onClick={() => {
+                        setGrounds(
+                          grounds.filter((x) => x.ground_id !== g.ground_id)
+                        );
+                        setData(null);
+                      }}
+                    >
+                      ×
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          <button
+            className="btn-primary"
+            onClick={findWindow}
+            disabled={loading}
+          >
+            {loading ? "Checking air quality…" : "Find best window"}
+          </button>
+
+          {message && (
+            <p className="status-banner" role="status">
+              {message}
+            </p>
+          )}
+        </section>
+
+        <section className="card map-wrapper">
+          <h2 className="card-title">
+            Interactive Map
+            <span className="hint-text">Click to pin a ground manually</span>
+          </h2>
+          <MapView
+            college={college}
+            grounds={data?.grounds ?? grounds}
+            onAdd={addGround}
+            onMoveGround={moveGround}
+          />
+          {best && (
+            <div className="map-float-card">
+              <div className="map-float-tag">Best Window</div>
+              <div className="map-float-aqi">
+                {best.predicted_aqi}
+                <span>AQI</span>
+              </div>
+              <div className="map-float-name">{best.ground_name}</div>
+            </div>
+          )}
+          <div className="map-legend">
+            <span className="legend-item">
+              <i className="legend-dot" style={{ background: "#1d4ed8" }} />
+              College
+            </span>
+            <span className="legend-item">
+              <i className="legend-dot" style={{ background: "#0f766e" }} />
+              Cricket Ground
+            </span>
+            <span className="legend-item">
+              <i className="legend-dot" style={{ background: "#b45309" }} />
+              Monitoring Station
+            </span>
+            <span className="legend-item">
+              <i className="legend-line" />
+              Ground → Station Distance
+            </span>
+            <span className="legend-item">
+              <i className="legend-halo" />
+              Low-Trust / Rough Estimate
+            </span>
+          </div>
+        </section>
+      </div>
+
+      {data && (
+        <section className="card" id = "comparison">
+          <h2 className="card-title">Ground Comparison</h2>
+          {data.grounds.some((g) => g.trust === "Low") && (
+            <div className="warning-callout" role="alert">
+              <span>
+                <strong>Captain’s Heads-Up:</strong> One or more grounds (
+                {data.grounds
+                  .filter((g) => g.trust === "Low")
+                  .map((g) => g.ground_name)
+                  .join(", ")}
+                ) are relying on a distant or outdated monitoring station. Treat
+                those AQI numbers as rough estimates—consider choosing a
+                High-trust ground or shortening high-intensity drills if smog
+                looks heavy.
+              </span>
+            </div>
+          )}
+          <div className="bento-ground-grid">
+            {data.grounds.map((g) => {
+              const top = [...(g.hourly_forecast ?? [])].sort((a, b) => b.score - a.score)[0];
+              const aqi = top?.predicted_aqi ?? 0;
+              const pct = Math.min(100, Math.round((aqi / 300) * 100));
+              return (
+                <div key={g.ground_id} className="bento-ground-card">
+                  <div className="bento-ground-top">
+                    <div>
+                      <div className="bento-ground-title">{g.ground_name}</div>
+                      <div className="bento-ground-sub">
+                        {g.college_distance_km} km away · Station {g.station?.distance_km ?? "—"} km
+                      </div>
+                    </div>
+                    <Badge trust={g.trust} />
+                  </div>
+                  <div className="pill-meter-row">
+                    <div className="pill-meter-labels">
+                      <span>Predicted AQI: {aqi}</span>
+                      <span>{aqiCategory(aqi)}</span>
+                    </div>
+                    <div className="pill-meter-track">
+                      <div
+                        className="pill-meter-fill"
+                        style={{ width: `${pct}%`, background: aqiColor(aqi) }}
+                      />
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          <div className="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Ground</th>
+                  <th>Predicted AQI</th>
+                  <th>Current PM2.5</th>
+                  <th>From College</th>
+                  <th>Station Distance</th>
+                  <th>Last Reported</th>
+                  <th>Trust</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.grounds.map((g) => {
+                  const top = [...(g.hourly_forecast ?? [])].sort(
+                    (a, b) => b.score - a.score
+                  )[0];
+                  return (
+                    <tr key={g.ground_id}>
+                      <td>
+                        <span className="cell-primary">{g.ground_name}</span>
+                      </td>
+                      <td>
+                        {top ? (
+                          <>
+                            <span className="cell-primary">
+                              {top.predicted_aqi}
+                            </span>
+                            <span className="cell-sub">{time(top.hour)}</span>
+                          </>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                      <td>
+                        <span className="cell-primary">
+                          {g.station?.pm25 ?? "—"}
+                        </span>
+                        {g.station?.pm25 != null && (
+                          <span className="cell-sub">µg/m³</span>
+                        )}
+                      </td>
+                      <td>{g.college_distance_km} km</td>
+                      <td>
+                        {g.station ? `${g.station.distance_km} km` : "—"}
+                      </td>
+                      <td>
+                        <span className="cell-primary">
+                          {age(g.station?.reported_at || g.station?.last_reported)}
+                        </span>
+                        <span className="cell-sub">
+                          {time(g.station?.reported_at || g.station?.last_reported)}
+                        </span>
+                      </td>
+                      <td>
+                        <Badge trust={g.trust} />
+                        <span className="cell-sub">{g.trust_reason}</span>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {data && (
+        <section className="card forecast-section" id = "timeline">
+          <h2 className="card-title">Hourly Forecast Timeline</h2>
+          {data.grounds.map((g) => {
+            const forecast = g.hourly_forecast ?? [];
+            const topScore = Math.max(...forecast.map((h) => h.score ?? 0), -1);
+            return (
+              <div key={g.ground_id} className="forecast-ground-block">
+                <div className="forecast-ground-header">
+                  <span className="forecast-ground-name">{g.ground_name}</span>
+                  <Badge trust={g.trust} />
+                </div>
+                {forecast.length === 0 ? (
+                  <p className="hint-text">No hourly forecast available.</p>
+                ) : (
+                  <>
+                    <div className="forecast-strip">
+                      {forecast.map((h) => {
+                        const isBest = h.score === topScore;
+                        const color = aqiColor(h.predicted_aqi);
+                        const overLimit = h.predicted_aqi > PRACTICE_MODES[practiceMode].cautionMax;
+                        const barWidth = Math.min(
+                          100,
+                          Math.round((h.predicted_aqi / 300) * 100)
+                        );
+                        return (
+                          <div
+                            key={h.hour}
+                            className={`hour-pill ${isBest ? "is-best" : ""} ${overLimit ? "over-limit" : ""}`}
+                          >
+                            <div className="hour-time-row">
+                              <span>{shortTime(h.hour)}</span>
+                              {isBest && <span className="best-dot">Best</span>}
+                            </div>
+                            <div className="hour-aqi" style={{ color }}>
+                              {h.predicted_aqi}
+                            </div>
+                            <div className="hour-bar-track">
+                              <div
+                                className="hour-bar-fill"
+                                style={{
+                                  width: `${barWidth}%`,
+                                  background: color,
+                                }}
+                              />
+                            </div>
+                            <div className="hour-meta">
+                              <span>{h.temp_c}°C</span>
+                              <span>{h.wind_kmh} km/h</span>
+                            </div>
+                            {(h.rain_pct != null || h.humidity_pct != null) && (
+                              <div className="hour-weather-sub">
+                                {h.rain_pct != null && (
+                                  <span className={h.rain_pct >= 30 ? "rain-warn" : ""}>
+                                    💧 {h.rain_pct}%
+                                  </span>
+                                )}
+                                {h.humidity_pct != null && <span>RH {h.humidity_pct}%</span>}
+                              </div>
+                            )}
+                            {overLimit && (
+                              <span className="limit-tag">Above {PRACTICE_MODES[practiceMode].label} limit</span>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </section>
+      )}
+      {data && (
+        <section className="charts-bento-grid" id = "charts">
+          {/* Card 1: Full-width or 1/2-width Ground Comparison Bar Chart */}
+          <div className="card chart-card chart-card-full">
+            <h2 className="card-title">Ground Comparison Chart</h2>
+            <GroundComparisonBars
+              grounds={data.grounds}
+              limitAqi={PRACTICE_MODES[practiceMode].cautionMax}
+              modeLabel={PRACTICE_MODES[practiceMode].label}
+            />
+          </div>
+
+          {/* Cards 2+: Two grounds per row (Line Chart + Wind Bars together) */}
+          {data.grounds.map((g) => {
+            const forecast = g.hourly_forecast ?? [];
+            return (
+              <div key={g.ground_id} className="card chart-card">
+                <div className="forecast-ground-header">
+                  <span className="forecast-ground-name">{g.ground_name}</span>
+                  <Badge trust={g.trust} />
+                </div>
+                {forecast.length === 0 ? (
+                  <p className="hint-text">No forecast data available.</p>
+                ) : (
+                  <>
+                    <ForecastLineChart forecast={forecast} />
+                    <WindMiniBars forecast={forecast} />
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </section>
+      )}
+    </main>
+  );
+}
