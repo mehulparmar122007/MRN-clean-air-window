@@ -8,7 +8,7 @@ const trustColor = (trust) => {
   return "#dc2626";
 };
 
-export default function MapView({ college, grounds, onAdd, onMoveGround }) {
+export default function MapView({ college, grounds, pinMode, onAdd, onMoveGround }) {
   const box = useRef(null);
   const map = useRef(null);
   const layer = useRef(null);
@@ -105,30 +105,30 @@ export default function MapView({ college, grounds, onAdd, onMoveGround }) {
         dot(s.lat, s.lon, `${s.station_name} (${g.trust} trust)`, "#b45309");
       }
 
-      // Draggable ground marker (so captains can fine-tune pin placement)
+      // Verified ground marker (locked to verified coordinates)
       const groundIcon = L.divIcon({
         className: "",
-        html: `<div style="width:18px;height:18px;border-radius:50%;background:#0f766e;border:2.5px solid #fff;box-shadow:0 2px 6px rgba(15,23,42,0.35);cursor:grab;"></div>`,
+        html: `<div style="width:18px;height:18px;border-radius:50%;background:#0f766e;border:2.5px solid #fff;box-shadow:0 2px 6px rgba(15,23,42,0.35);"></div>`,
         iconSize: [18, 18],
         iconAnchor: [9, 9],
       });
 
-      const marker = L.marker([g.lat, g.lon], {
+      L.marker([g.lat, g.lon], {
         icon: groundIcon,
-        draggable: true,
+        draggable: false,
       })
-        .bindTooltip(`${g.ground_name} (drag to adjust)`, {
+        .bindTooltip(`${g.ground_name} (Verified Ground)`, {
           direction: "top",
           offset: [0, -10],
         })
         .addTo(layer.current);
-
-      marker.on("dragend", (e) => {
-        const { lat, lng } = e.target.getLatLng();
-        move.current?.(g.ground_id, Number(lat.toFixed(4)), Number(lng.toFixed(4)));
-      });
     });
   }, [college, grounds]);
+
+  useEffect(() => {
+    if (!box.current) return;
+    box.current.style.cursor = pinMode ? "crosshair" : "";
+  }, [pinMode]);
 
   return <div id="map" ref={box} />;
 }
