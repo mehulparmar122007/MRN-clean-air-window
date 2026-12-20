@@ -190,8 +190,7 @@ def _collect_observations(ground, now):
     observations, station_views = [], []
     for meta in _query_stations(ground["lat"], ground["lon"]):
         distance = haversine_km(ground["lat"], ground["lon"], float(meta["lat"]), float(meta["lon"]))
-        if distance > 20:
-            continue
+
         reading = _latest_reading(meta["station_id"])
         if not reading or reading.get("pm25") is None:
             continue
@@ -260,7 +259,7 @@ def _plan_ground(ground, data, slots, now):
     if stations:
         primary = stations[0]
         tier = primary["trust"] if len(stations) == 1 else max(stations, key=lambda s: s["trust_weight"])["trust"]
-        reason = f"{len(stations)} active station(s) within 20 km; closest is {primary['distance_km']:.1f} km away."
+        reason = f"{len(stations)} active station(s); closest is {primary['distance_km']:.1f} km away."
         station = {**primary, "pm25": float(primary["pm25"])}
     else:
         trust_result = evaluate_trust(None, None)
