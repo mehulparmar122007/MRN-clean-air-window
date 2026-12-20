@@ -5,7 +5,7 @@ from typing import Dict, Optional
 
 DISTANCE_SCALE_KM = 6.0
 AGE_SCALE_HOURS = 3.0
-
+MAX_DISTANCE_KM = 500
 MAX_AGE_HOURS = 12.0
 
 
@@ -14,7 +14,7 @@ def station_trust_weight(distance_km: float, age_minutes: float) -> float:
     if distance_km < 0 or age_minutes < 0:
         raise ValueError("Distance and age must be non-negative.")
     age_hours = age_minutes / 60.0
-    if age_hours > MAX_AGE_HOURS:
+    if distance_km > MAX_DISTANCE_KM or age_hours > MAX_AGE_HOURS:
         return 0.0
     return round(
         math.exp(-distance_km / DISTANCE_SCALE_KM) * math.exp(-age_hours / AGE_SCALE_HOURS),
