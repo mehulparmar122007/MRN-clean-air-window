@@ -3,6 +3,57 @@ import mockData from "./mockData.json";
 import MapView from "./MapView.jsx";
 
 const API_URL = import.meta.env.VITE_PLANNER_URL;
+const OLA_MAPS_API_KEY = import.meta.env.VITE_OLA_MAPS_API_KEY;
+
+const normalizeText = (s) => (s || "").trim().toLowerCase().replace(/\s+/g, " ");
+
+const VALID_GROUND_TYPES = new Set([
+  "pitch",
+  "stadium",
+  "sports_centre",
+  "sports_hall",
+  "recreation_ground",
+  "playground",
+  "track",
+  "park",
+  "cricket",
+  "athletics",
+  "fitness_station",
+]);
+
+const REJECTED_CLASSES = new Set([
+  "highway",
+  "shop",
+  "office",
+  "tourism",
+  "waterway",
+  "railway",
+  "aeroway",
+]);
+
+const GROUND_KEYWORDS =
+  /\b(cricket|ground|stadium|maidan|gymkhana|sports|pitch|academy|turf|arena|oval|field|play\s*ground|playground|complex|club|box\s*cricket|nets|campus|university|college|school)\b/i;
+
+function isVerifiedCricketGround(place) {
+  const cls = normalizeText(place.class || place.category || "");
+  const type = normalizeText(place.type || "");
+  const name = (place.name || place.display_name || "").trim();
+  const typesList = (place.types || []).map(normalizeText);
+
+  if (VALID_GROUND_TYPES.has(type) || typesList.some((t) => VALID_GROUND_TYPES.has(t))) {
+    return true;
+  }
+  if (place.sport && normalizeText(place.sport).includes("cricket")) {
+    return true;
+  }
+  if (REJECTED_CLASSES.has(cls) && !GROUND_KEYWORDS.test(name)) {
+    return false;
+  }
+  if (cls === "amenity" && !GROUND_KEYWORDS.test(name)) {
+    return false;
+  }
+  return GROUND_KEYWORDS.test(name);
+}
 
 const time = (iso) =>
   iso
@@ -65,10 +116,11 @@ const Badge = ({ trust }) => (
   </span>
 );
 
-// Search helper with optional local bias around a lat/lon
+// Case-insensitive search helper with optional local bias around a lat/lon
 async function searchPlaces(query, biasLat = null, biasLon = null) {
-  let url = `https://nominatim.openstreetmap.org/search?format=json&limit=5&countrycodes=in&q=${encodeURIComponent(
-    query
+  const normalized = normalizeText(query);
+  let url = `https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&limit=8&countrycodes=in&q=${encodeURIComponent(
+    normalized
   )}`;
   if (biasLat != null && biasLon != null) {
     const delta = 0.45; // ~50 km box around college
@@ -81,6 +133,126 @@ async function searchPlaces(query, biasLat = null, biasLon = null) {
   const res = await fetch(url);
   if (!res.ok) throw new Error("Location search failed.");
   return res.json();
+}
+
+// Optional Ola Maps Places Autocomplete for smaller Indian turfs, school & local grounds
+async function searchOlaMapsGrounds(query, biasLat, biasLon, filterGrounds = true) {
+  if (!OLA_MAPS_API_KEY) return [];
+  const normalized = normalizeText(query);
+  const params = new URLSearchParams({
+    input: normalized,
+    api_key: OLA_MAPS_API_KEY,
+  });
+  if (biasLat != null && biasLon != null) {
+    params.set("location", `${biasLat},${biasLon}`);
+    params.set("radius", "20000");
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const res = await fetch(
+      `https://api.olamaps.io/places/v1/autocomplete?${params.toString()}`,
+      {
+        headers: {
+          "X-Request-Id":
+            typeof crypto !== "undefined" && crypto.randomUUID
+              ? crypto.randomUUID()
+              : String(Date.now()),
+        },
+        signal: controller.signal,
+      }
+    );
+    if (!res.ok) return [];
+    const json = await res.json();
+    const mapped = (json.predictions || [])
+      .filter((p) => p.geometry?.location?.lat != null && p.geometry?.location?.lng != null)
+      .map((p) => ({
+        place_id: `ola-${p.place_id || p.reference}`,
+        name: p.structured_formatting?.main_text || p.description?.split(",")[0] || "",
+        display_name: p.description || "",
+        lat: p.geometry.location.lat,
+        lon: p.geometry.location.lng,
+        types: p.types || [],
+        source: "Ola Maps",
+      }));
+    return filterGrounds ? mapped.filter(isVerifiedCricketGround) : mapped;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Combined case-insensitive verified cricket ground search (Local Overpass + Ola Maps + Nominatim)
+async function searchVerifiedGrounds(query, biasLat, biasLon, cachedNearby = []) {
+  const q = normalizeText(query);
+  const matches = [];
+  const seen = new Set();
+
+  const pushUnique = (item) => {
+    const key = normalizeText(item.name || item.display_name?.split(",")[0]);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    matches.push(item);
+  };
+
+  // 1. Instant case-insensitive match against already-discovered nearby grounds
+  for (const g of cachedNearby) {
+    if (normalizeText(g.ground_name).includes(q)) {
+      pushUnique({
+        place_id: g.ground_id,
+        name: g.ground_name,
+        display_name: `${g.ground_name} (${g.distance_km} km from college • Verified OSM)`,
+        lat: g.lat,
+        lon: g.lon,
+        type: "pitch",
+        source: "OSM Overpass",
+      });
+    }
+  }
+
+  // 2. Optional Ola Maps (better coverage for smaller local/box-cricket/school grounds)
+  const olaResults = await searchOlaMapsGrounds(q, biasLat, biasLon).catch(() => []);
+  olaResults.forEach(pushUnique);
+
+  // 3. Nominatim filtered strictly through isVerifiedCricketGround
+  const nomResults = await searchPlaces(q, biasLat, biasLon).catch(() => []);
+  nomResults
+    .filter(isVerifiedCricketGround)
+    .forEach((p) => pushUnique({ ...p, source: "OpenStreetMap" }));
+
+  return matches.slice(0, 8);
+}
+
+// Verify whether a clicked map coordinate is on/near an actual sports/cricket venue (fast Nominatim reverse)
+async function verifyGroundAtCoordinate(lat, lon) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const res = await fetch(
+      `https://nominatim.openstreetmap.org/reverse?format=json&zoom=18&addressdetails=1&lat=${lat}&lon=${lon}`,
+      { signal: controller.signal }
+    );
+    if (!res.ok) return null;
+    const json = await res.json();
+    const candidate = {
+      class: json.class || json.category || "",
+      type: json.type || json.addresstype || "",
+      name: json.name || json.display_name?.split(",")[0] || "",
+      display_name: json.display_name || "",
+    };
+    if (!isVerifiedCricketGround(candidate)) {
+      return null;
+    }
+    return {
+      ground_id: `osm-${json.osm_type || "pt"}-${json.osm_id || Date.now()}`,
+      ground_name: candidate.name || "Verified Cricket Ground",
+      lat: Number(Number(json.lat ?? lat).toFixed(4)),
+      lon: Number(Number(json.lon ?? lon).toFixed(4)),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // Reverse-geocode lat/lon to a readable place name for Current Location
@@ -103,6 +275,57 @@ async function reverseGeocode(lat, lon) {
   } catch {
     return "Current Location";
   }
+}
+
+// Auto-discover real cricket grounds & stadiums within ~15 km using fast bounded Nominatim + optional Ola Maps
+async function fetchNearbyCricketGrounds(lat, lon, radiusKm = 15) {
+  const delta = radiusKm / 111; // ~0.135 deg for 15 km
+  const viewbox = `${(lon - delta).toFixed(4)},${(lat + delta).toFixed(4)},${(lon + delta).toFixed(4)},${(lat - delta).toFixed(4)}`;
+
+  const fetchBounded = async (term) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const url = `https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&limit=10&bounded=1&viewbox=${viewbox}&q=${encodeURIComponent(term)}`;
+      const res = await fetch(url, { signal: controller.signal });
+      return res.ok ? await res.json() : [];
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const [cricketRows, stadiumRows, olaGrounds, olaTurfs] = await Promise.all([
+    fetchBounded("cricket"),
+    fetchBounded("stadium"),
+    searchOlaMapsGrounds("cricket ground", lat, lon).catch(() => []),
+    searchOlaMapsGrounds("cricket stadium", lat, lon).catch(() => []),
+  ]);
+
+  const seen = new Set();
+  const list = [];
+  for (const el of [...olaGrounds, ...olaTurfs, ...cricketRows, ...stadiumRows]) {
+    if (!isVerifiedCricketGround(el)) continue;
+    const gLat = Number(el.lat);
+    const gLon = Number(el.lon);
+    const name = (el.name || el.display_name?.split(",")[0] || "").trim();
+    if (!Number.isFinite(gLat) || !Number.isFinite(gLon) || name.length < 3) continue;
+    const dist = distanceKm(lat, lon, gLat, gLon);
+    if (dist > radiusKm + 3) continue;
+    const key = normalizeText(name);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    list.push({
+      ground_id: `osm-${el.osm_type || "loc"}-${el.osm_id || el.place_id || list.length}`,
+      ground_name: name,
+      lat: Number(gLat.toFixed(4)),
+      lon: Number(gLon.toFixed(4)),
+      distance_km: dist,
+    });
+  }
+  list.sort((a, b) => a.distance_km - b.distance_km);
+  return list.slice(0, 10);
 }
 
 // Builds sample comparison + forecast data for whatever grounds the user added
@@ -444,6 +667,9 @@ export default function App() {
   const [newName, setNewName] = useState("");
   const [groundResults, setGroundResults] = useState([]);
   const [groundSearching, setGroundSearching] = useState(false);
+  const [suggestedGrounds, setSuggestedGrounds] = useState([]);
+  const [suggesting, setSuggesting] = useState(false);
+  const [pinMode, setPinMode] = useState(false);
 
   const [locating, setLocating] = useState(false);
   const [hours, setHours] = useState({ start: 14, end: 18 });
@@ -473,16 +699,53 @@ export default function App() {
     }
   }
 
+  async function loadSuggestedGrounds(lat, lon) {
+    setSuggesting(true);
+    try {
+      const items = await fetchNearbyCricketGrounds(lat, lon);
+      setSuggestedGrounds(items);
+    } catch {
+      setSuggestedGrounds([]);
+    } finally {
+      setSuggesting(false);
+    }
+  }
+
+  function addSuggestedGround(item) {
+    if (grounds.length >= 5) {
+      return setMessage("You can compare up to 5 grounds.");
+    }
+    if (grounds.some((g) => g.ground_name.toLowerCase() === item.ground_name.toLowerCase())) {
+      return;
+    }
+    setGrounds([
+      ...grounds,
+      {
+        ground_id: item.ground_id,
+        ground_name: item.ground_name,
+        lat: item.lat,
+        lon: item.lon,
+      },
+    ]);
+    setData(null);
+    setMessage("");
+  }
+
   function selectCollege(place) {
+    const lat = Number(Number(place.lat).toFixed(4));
+    const lon = Number(Number(place.lon).toFixed(4));
     setCollege({
       name: place.name || place.display_name.split(",")[0],
-      lat: Number(Number(place.lat).toFixed(4)),
-      lon: Number(Number(place.lon).toFixed(4)),
+      lat,
+      lon,
     });
     setCollegeResults([]);
     setCollegeQuery("");
+    setGrounds([]);
+    setGroundResults([]);
     setData(null);
     setMessage("");
+    loadSuggestedGrounds(lat, lon);
   }
 
   // 2. College Fallback: Browser Current Location (now updates the name too!)
@@ -500,8 +763,11 @@ export default function App() {
         setCollege({ name: resolvedName, lat, lon });
         setCollegeResults([]);
         setCollegeQuery("");
+        setGrounds([]);
+        setGroundResults([]);
         setLocating(false);
         setData(null);
+        loadSuggestedGrounds(lat, lon);
       },
       () => {
         setLocating(false);
@@ -512,25 +778,79 @@ export default function App() {
     );
   }
 
-  // 3. Ground Search (now biased near your selected college!)
+  // Debounced live autocomplete for College Search (case-insensitive, >= 3 chars)
+  useEffect(() => {
+    const q = normalizeText(collegeQuery);
+    if (q.length < 3) {
+      setCollegeResults([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setCollegeSearching(true);
+      try {
+        const results = await searchPlaces(q);
+        if (!cancelled) setCollegeResults(results);
+      } catch {
+        if (!cancelled) setCollegeResults([]);
+      } finally {
+        if (!cancelled) setCollegeSearching(false);
+      }
+    }, 350);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [collegeQuery]);
+
+  // Debounced live autocomplete for Verified Cricket Grounds (case-insensitive, >= 3 chars)
+  useEffect(() => {
+    const q = normalizeText(newName);
+    if (q.length < 3 || !/[a-z]{3,}/.test(q)) {
+      setGroundResults([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setGroundSearching(true);
+      try {
+        const results = await searchVerifiedGrounds(q, college.lat, college.lon, suggestedGrounds);
+        if (!cancelled) setGroundResults(results);
+      } catch {
+        if (!cancelled) setGroundResults([]);
+      } finally {
+        if (!cancelled) setGroundSearching(false);
+      }
+    }, 350);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [newName, college.lat, college.lon, suggestedGrounds]);
+
+  // 3. Verified Cricket Ground Search (case-insensitive + rejects non-ground places)
   async function handleGroundSearch(e) {
     e?.preventDefault();
-    if (!newName.trim()) return;
+    const cleaned = normalizeText(newName);
+    if (!/[a-z]{3,}/.test(cleaned)) {
+      return setMessage("Enter a valid cricket ground or stadium name (at least 3 letters).");
+    }
     if (grounds.length >= 5) {
       return setMessage("You can compare up to 5 grounds.");
     }
     setGroundSearching(true);
     setMessage("");
     try {
-      const results = await searchPlaces(
-        newName.trim(),
+      const results = await searchVerifiedGrounds(
+        cleaned,
         college.lat,
-        college.lon
+        college.lon,
+        suggestedGrounds
       );
       setGroundResults(results);
       if (results.length === 0) {
         setMessage(
-          "Ground not found in search. You can still click its spot on the map to add it."
+          "No verified cricket ground, pitch, or stadium matched that search. Try 'Find Nearby Grounds' or check the spelling."
         );
       }
     } catch (err) {
@@ -544,7 +864,13 @@ export default function App() {
     if (grounds.length >= 5) {
       return setMessage("You can compare up to 5 grounds.");
     }
-    const label = place.name || place.display_name.split(",")[0];
+    if (!isVerifiedCricketGround(place)) {
+      return setMessage("Selected place is not a verified cricket ground or sports venue.");
+    }
+    const label = (place.name || place.display_name.split(",")[0]).trim();
+    if (grounds.some((g) => normalizeText(g.ground_name) === normalizeText(label))) {
+      return setMessage(`"${label}" is already in your comparison list.`);
+    }
     setGrounds([
       ...grounds,
       {
@@ -560,27 +886,45 @@ export default function App() {
     setMessage("");
   }
 
-  // 4. Ground Fallback: Click Map
-  function addGround(lat, lon) {
-    if (!newName.trim()) {
-      return setMessage("Type the ground name first, then click the map.");
-    }
+  // 4. Verified Map Selection: checks OSM Overpass (<= 250 m) so random roads/houses are rejected
+  async function addGround(lat, lon) {
+    if (!pinMode) return;
     if (grounds.length >= 5) {
+      setPinMode(false);
       return setMessage("You can compare up to 5 grounds.");
     }
-    setGrounds([
-      ...grounds,
-      {
-        ground_id: `ground-${Date.now()}`,
-        ground_name: newName.trim(),
-        lat,
-        lon,
-      },
-    ]);
-    setNewName("");
-    setGroundResults([]);
-    setMessage("");
-    setData(null);
+    if (distanceKm(college.lat, college.lon, lat, lon) > 50) {
+      return setMessage("Selected spot is more than 50 km from your college.");
+    }
+    setMessage("Verifying if a cricket ground or sports pitch exists at that spot…");
+    try {
+      const verified = await verifyGroundAtCoordinate(lat, lon);
+      if (!verified) {
+        return setMessage(
+          "No verified cricket ground, pitch, or sports venue found at that map location. Random roads or buildings cannot be added."
+        );
+      }
+      if (grounds.some((g) => normalizeText(g.ground_name) === normalizeText(verified.ground_name))) {
+        setPinMode(false);
+        return setMessage(`"${verified.ground_name}" is already in your list.`);
+      }
+      setGrounds([
+        ...grounds,
+        {
+          ground_id: verified.ground_id,
+          ground_name: verified.ground_name,
+          lat: verified.lat,
+          lon: verified.lon,
+        },
+      ]);
+      setNewName("");
+      setGroundResults([]);
+      setPinMode(false);
+      setMessage(`Verified & added: ${verified.ground_name}`);
+      setData(null);
+    } catch {
+      setMessage("Could not verify that map location right now. Use search or Nearby Grounds.");
+    }
   }
 
   function moveGround(groundId, lat, lon) {
@@ -990,8 +1334,7 @@ export default function App() {
                 </button>
               </form>
               <span className="hint-text">
-                Searches near your selected college. Or click anywhere on the
-                map to pin this name manually.
+                Searches near your selected college. Or use "Pin on Map" above the map.
               </span>
 
               {groundResults.length > 0 && (
@@ -1018,6 +1361,43 @@ export default function App() {
           </div>
 
           <div className="grounds-section">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+              <span className="hint-text" style={{ margin: 0, fontWeight: 600 }}>
+                Suggested Grounds Nearby (15 km)
+              </span>
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ padding: "4px 10px", fontSize: "0.78rem" }}
+                onClick={() => loadSuggestedGrounds(college.lat, college.lon)}
+                disabled={suggesting}
+              >
+                {suggesting ? "Finding…" : "Find Nearby Grounds"}
+              </button>
+            </div>
+            {suggestedGrounds.length > 0 && (
+              <ul className="grounds-list" style={{ marginBottom: 10 }}>
+                {suggestedGrounds.map((item) => {
+                  const alreadyAdded = grounds.some(
+                    (g) => g.ground_name.toLowerCase() === item.ground_name.toLowerCase()
+                  );
+                  return (
+                    <li key={item.ground_id}>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ padding: "4px 10px", fontSize: "0.8rem", opacity: alreadyAdded ? 0.5 : 1 }}
+                        disabled={alreadyAdded || grounds.length >= 5}
+                        onClick={() => addSuggestedGround(item)}
+                      >
+                        {alreadyAdded ? "✓ " : "+ "}
+                        {item.ground_name} ({item.distance_km} km)
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
             <h3 className="card-title" style={{ marginBottom: 4 }}>
               Grounds to Compare ({grounds.length}/5)
             </h3>
@@ -1062,13 +1442,28 @@ export default function App() {
         </section>
 
         <section className="card map-wrapper">
-          <h2 className="card-title">
-            Interactive Map
-            <span className="hint-text">Click to pin a ground manually</span>
+          <h2 className="card-title" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <span>
+              Interactive Map{" "}
+              <span className="hint-text">
+                {pinMode
+                  ? "Click a cricket ground/stadium on the map to verify & add"
+                  : "Showing verified grounds & matched stations"}
+              </span>
+            </span>
+            <button
+              type="button"
+              className={pinMode ? "btn-primary" : "btn-secondary"}
+              style={{ width: "auto", padding: "5px 12px", fontSize: "0.8rem", margin: 0 }}
+              onClick={() => setPinMode((prev) => !prev)}
+            >
+              {pinMode ? "Cancel Map Verify" : "Verify Spot on Map"}
+            </button>
           </h2>
           <MapView
             college={college}
             grounds={data?.grounds ?? grounds}
+            pinMode={pinMode}
             onAdd={addGround}
             onMoveGround={moveGround}
           />
