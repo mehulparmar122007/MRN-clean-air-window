@@ -86,7 +86,24 @@ function topSlot(g) {
   return [...rows].sort((a, b) => key(b) - key(a) || a.predicted_aqi - b.predicted_aqi)[0];
 }
 
-const NO_DATA_COLOR = "#94a3b8";
+// M10: Deterministic ground ID from rounded coordinates (prevents duplicate records on re-add)
+const coordGroundId = (lat, lon) =>
+  `ground-${Number(lat).toFixed(4)}_${Number(lon).toFixed(4)}`;
+
+// M8: Persist & restore user state safely via localStorage
+const STORAGE_KEY = "clear_air_window_state_v1";
+function loadSavedState() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+const NO_DATA_COLOR = "#64748b";
 
 // H7: Normalize API payload so missing fields never crash the page with a TypeError
 function sanitizeApiResponse(raw) {
@@ -633,12 +650,13 @@ function GroundComparisonBars({ grounds, limitAqi, modeLabel }) {
     };
   });
 
-  const w = 560;
-  const h = 160;
-  const padL = 36;
+  // M12: Taller mobile-friendly chart with readable 12px+ labels
+  const w = 460;
+  const h = 195;
+  const padL = 40;
   const padR = 16;
-  const padT = 22;
-  const padB = 34;
+  const padT = 26;
+  const padB = 38;
   const chartH = h - padT - padB;
   const maxVal = Math.max(limitAqi + 30, ...rows.map((r) => r.aqi ?? 0), 150);
 
@@ -669,7 +687,7 @@ function GroundComparisonBars({ grounds, limitAqi, modeLabel }) {
           strokeWidth="1.5"
           strokeDasharray="5 4"
         />
-        <text x={padL - 6} y={limitY + 3} textAnchor="end" fontSize="9" fontWeight="700" fill="#dc2626">
+        <text x={padL - 6} y={limitY + 4} textAnchor="end" fontSize="12" fontWeight="700" fill="#dc2626">
           {limitAqi}
         </text>
 
@@ -680,10 +698,10 @@ function GroundComparisonBars({ grounds, limitAqi, modeLabel }) {
           if (r.aqi == null) {
             return (
               <g key={r.id}>
-                <text x={cx} y={padT + chartH - 8} textAnchor="middle" fontSize="11" fontWeight="700" fill={NO_DATA_COLOR}>
+                <text x={cx} y={padT + chartH - 8} textAnchor="middle" fontSize="12" fontWeight="700" fill={NO_DATA_COLOR}>
                   No data
                 </text>
-                <text x={cx} y={h - 12} textAnchor="middle" fontSize="10" fontWeight="600" fill="#334155">
+                <text x={cx} y={h - 12} textAnchor="middle" fontSize="12" fontWeight="600" fill="#334155">
                   {r.name}
                 </text>
               </g>
@@ -694,10 +712,10 @@ function GroundComparisonBars({ grounds, limitAqi, modeLabel }) {
           return (
             <g key={r.id}>
               <rect x={x} y={y} width={barW} height={bh} rx="6" fill={aqiColor(r.aqi)} />
-              <text x={cx} y={y - 6} textAnchor="middle" fontSize="11" fontWeight="800" fill="#0f172a">
+              <text x={cx} y={y - 6} textAnchor="middle" fontSize="13" fontWeight="800" fill="#0f172a">
                 {r.aqi}
               </text>
-              <text x={cx} y={h - 12} textAnchor="middle" fontSize="10" fontWeight="600" fill="#334155">
+              <text x={cx} y={h - 12} textAnchor="middle" fontSize="12" fontWeight="600" fill="#334155">
                 {r.name}
               </text>
             </g>
@@ -732,13 +750,23 @@ function WindMiniBars({ forecast }) {
 }
 
 export default function App() {
-  const [college, setCollege] = useState({
-    name: "Saurashtra University, Rajkot",
-    lat: 22.2904,
-    lon: 70.7429,
+  const saved = useRef(loadSavedState()).current;
+  const [college, setCollege] = useState(
+    saved?.college?.name && Number.isFinite(saved.college.lat) && Number.isFinite(saved.college.lon)
+      ? saved.college
+      : {
+          name: "Saurashtra University, Rajkot",
+          lat: 22.2904,
+          lon: 70.7429,
+        }
+  );
+  // M5/M6: Keep manual coordinate & distance drafts as strings so fields can be emptied cleanly
+  const [coordDraft, setCoordDraft] = useState({
+    lat: String(college.lat),
+    lon: String(college.lon),
   });
-  // C4: Start with an empty grounds list in live mode; never pre-fill made-up mock grounds
-  const [grounds, setGrounds] = useState([]);
+  // C4: Start with an empty grounds list in live mode (or restore user's own saved grounds via M8)
+  const [grounds, setGrounds] = useState(Array.isArray(saved?.grounds) ? saved.grounds.slice(0, 5) : []);
   const [demoMode, setDemoMode] = useState(false);
 
   // Search states
@@ -754,9 +782,16 @@ export default function App() {
   const [pinMode, setPinMode] = useState(false);
 
   const [locating, setLocating] = useState(false);
-  const [hours, setHours] = useState({ start: 14, end: 18 });
-  const [maxKm, setMaxKm] = useState(10);
-  const [practiceMode, setPracticeMode] = useState("match");
+  const [hours, setHours] = useState(
+    saved?.hours && Number.isInteger(saved.hours.start) && Number.isInteger(saved.hours.end)
+      ? saved.hours
+      : { start: 14, end: 18 }
+  );
+  const [maxKm, setMaxKm] = useState(Number.isFinite(saved?.maxKm) ? saved.maxKm : 10);
+  const [maxKmInput, setMaxKmInput] = useState(String(Number.isFinite(saved?.maxKm) ? saved.maxKm : 10));
+  const [practiceMode, setPracticeMode] = useState(
+    saved?.practiceMode && PRACTICE_MODES[saved.practiceMode] ? saved.practiceMode : "match"
+  );
   const [copied, setCopied] = useState(false);
   const [data, setData] = useState(null);
   const [message, setMessage] = useState("");
@@ -926,11 +961,29 @@ export default function App() {
     );
   }
 
-  // H9: Debounced live autocomplete for College Search uses Ola Maps ONLY (no Nominatim on keystroke)
+  // M8: Save non-demo user selections to localStorage so reload keeps them
+  useEffect(() => {
+    if (demoMode) return;
+    try {
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({ college, grounds, hours, maxKm, practiceMode })
+      );
+    } catch {
+      // ignore storage quota/privacy errors
+    }
+  }, [college, grounds, hours, maxKm, practiceMode, demoMode]);
+
+  useEffect(() => {
+    setCoordDraft({ lat: String(college.lat), lon: String(college.lon) });
+  }, [college.lat, college.lon]);
+
+  // M4/H9: Debounced live autocomplete for College Search uses Ola Maps ONLY (resets searching on cleanup)
   useEffect(() => {
     const q = normalizeText(collegeQuery);
     if (q.length < 3 || !OLA_MAPS_API_KEY) {
       setCollegeResults([]);
+      setCollegeSearching(false);
       return;
     }
     let cancelled = false;
@@ -948,14 +1001,16 @@ export default function App() {
     return () => {
       cancelled = true;
       clearTimeout(timer);
+      setCollegeSearching(false);
     };
   }, [collegeQuery]);
 
-  // H9: Debounced live autocomplete for Grounds uses local cache + Ola Maps ONLY (never Nominatim)
+  // M4/H9: Debounced live autocomplete for Grounds uses local cache + Ola Maps ONLY (resets searching on cleanup)
   useEffect(() => {
     const q = normalizeText(newName);
     if (q.length < 3 || !/[a-z]{3,}/.test(q)) {
       setGroundResults([]);
+      setGroundSearching(false);
       return;
     }
     let cancelled = false;
@@ -979,6 +1034,7 @@ export default function App() {
     return () => {
       cancelled = true;
       clearTimeout(timer);
+      setGroundSearching(false);
     };
   }, [newName, college.lat, college.lon, suggestedGrounds]);
 
@@ -1022,16 +1078,19 @@ export default function App() {
       return setMessage("Selected place is not a verified cricket ground or sports venue.");
     }
     const label = (place.name || place.display_name.split(",")[0]).trim();
-    if (grounds.some((g) => normalizeText(g.ground_name) === normalizeText(label))) {
+    const latNum = Number(Number(place.lat).toFixed(4));
+    const lonNum = Number(Number(place.lon).toFixed(4));
+    const gid = coordGroundId(latNum, lonNum);
+    if (grounds.some((g) => g.ground_id === gid || normalizeText(g.ground_name) === normalizeText(label))) {
       return setMessage(`"${label}" is already in your comparison list.`);
     }
     setGrounds([
       ...grounds,
       {
-        ground_id: `ground-${Date.now()}`,
+        ground_id: gid,
         ground_name: label,
-        lat: Number(Number(place.lat).toFixed(4)),
-        lon: Number(Number(place.lon).toFixed(4)),
+        lat: latNum,
+        lon: lonNum,
       },
     ]);
     setGroundResults([]);
@@ -1168,7 +1227,13 @@ export default function App() {
       }
       if (reqId !== requestIdRef.current) return;
       if (!res.ok) {
-        throw new Error(json?.error || `Server returned ${res.status}`);
+        if (res.status === 429) {
+          throw new Error(json?.error || "Too many requests — please wait a minute and try again.");
+        }
+        if (res.status >= 500) {
+          throw new Error(json?.error || "The server is temporarily unavailable. Please try again shortly.");
+        }
+        throw new Error(json?.error || `Request error (${res.status})`);
       }
       setData(sanitizeApiResponse(json));
       setMessage("");
@@ -1281,6 +1346,30 @@ export default function App() {
           for live AWS readings.
         </section>
       )}
+
+      {data &&
+        !best &&
+        !data.no_safe_window &&
+        data.grounds.length > 0 &&
+        data.grounds.every((g) => g.college_distance_km > maxKm) && (
+          <section
+            className="card"
+            role="status"
+            style={{ borderLeft: "5px solid #d97706", background: "#fffbeb" }}
+          >
+            <h2 style={{ color: "#92400e", marginTop: 0 }}>
+              All selected grounds are beyond your {maxKm} km travel limit
+            </h2>
+            <p style={{ margin: "4px 0" }}>
+              The closest ground is{" "}
+              <strong>
+                {Math.min(...data.grounds.map((g) => g.college_distance_km)).toFixed(1)} km
+              </strong>{" "}
+              away. Increase <strong>Max Travel Distance</strong> or choose a closer ground to see a
+              recommended window.
+            </p>
+          </section>
+        )}
 
       {data?.no_safe_window && (
         <section
@@ -1476,15 +1565,23 @@ export default function App() {
                     <label key={k}>
                       {k.toUpperCase()}
                       <input
-                        type="number"
-                        step="0.0001"
-                        value={college[k]}
-                        onChange={(e) =>
-                          setCollege({
-                            ...college,
-                            [k]: Number(e.target.value),
-                          })
-                        }
+                        type="text"
+                        inputMode="decimal"
+                        value={coordDraft[k]}
+                        onChange={(e) => setCoordDraft({ ...coordDraft, [k]: e.target.value })}
+                        onBlur={() => {
+                          const raw = coordDraft[k].trim();
+                          const num = Number(raw);
+                          const [lo, hi] = k === "lat" ? [6, 37.5] : [68, 98];
+                          if (!raw || !Number.isFinite(num) || num < lo || num > hi) {
+                            setCoordDraft({ lat: String(college.lat), lon: String(college.lon) });
+                            setMessage(
+                              `${k.toUpperCase()} must be a valid India coordinate (${lo} to ${hi}).`
+                            );
+                            return;
+                          }
+                          setCollege({ ...college, [k]: Number(num.toFixed(4)) });
+                        }}
                       />
                     </label>
                   ))}
@@ -1529,10 +1626,27 @@ export default function App() {
             <label className="full-width">
               Max Travel Distance (km)
               <input
-                type="number"
-                min="1"
-                value={maxKm}
-                onChange={(e) => setMaxKm(Number(e.target.value))}
+                type="text"
+                inputMode="numeric"
+                value={maxKmInput}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setMaxKmInput(val);
+                  const n = Number(val);
+                  if (val.trim() !== "" && Number.isFinite(n) && n >= 1 && n <= 1000) {
+                    setMaxKm(n);
+                  }
+                }}
+                onBlur={() => {
+                  const n = Number(maxKmInput);
+                  if (!maxKmInput.trim() || !Number.isFinite(n) || n < 1 || n > 1000) {
+                    setMaxKmInput(String(maxKm));
+                    setMessage("Max Travel Distance must be between 1 and 1000 km.");
+                  } else {
+                    setMaxKm(n);
+                    setMaxKmInput(String(n));
+                  }
+                }}
               />
             </label>
 

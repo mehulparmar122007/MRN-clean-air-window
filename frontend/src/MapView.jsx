@@ -120,6 +120,8 @@ export default function MapView({ college, grounds, pinMode, onAdd, onMoveGround
       L.marker([g.lat, g.lon], {
         icon: groundIcon,
         draggable: false,
+        alt: g.ground_name || "Cricket ground",
+        title: g.ground_name || "Cricket ground",
       })
         .bindTooltip(tip, {
           direction: "top",
