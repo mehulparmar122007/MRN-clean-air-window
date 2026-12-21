@@ -113,11 +113,15 @@ export default function MapView({ college, grounds, pinMode, onAdd, onMoveGround
         iconAnchor: [9, 9],
       });
 
+      // H13: Pass a DOM node with textContent (never raw HTML string) to prevent XSS on hover
+      const tip = document.createElement("span");
+      tip.textContent = `${g.ground_name || "Unnamed ground"} (${g.verified === false ? "Unverified" : "Verified Ground"})`;
+
       L.marker([g.lat, g.lon], {
         icon: groundIcon,
         draggable: false,
       })
-        .bindTooltip(`${g.ground_name} (Verified Ground)`, {
+        .bindTooltip(tip, {
           direction: "top",
           offset: [0, -10],
         })

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import mockData from "./mockData.json";
 import MapView from "./MapView.jsx";
 
@@ -7,18 +7,13 @@ const OLA_MAPS_API_KEY = import.meta.env.VITE_OLA_MAPS_API_KEY;
 
 const normalizeText = (s) => (s || "").trim().toLowerCase().replace(/\s+/g, " ");
 
+// H12: Strict cricket/sports-pitch verification (rejects nightclubs, schools, roads, apartments, gyms, gardens, tennis)
 const VALID_GROUND_TYPES = new Set([
   "pitch",
   "stadium",
   "sports_centre",
-  "sports_hall",
   "recreation_ground",
-  "playground",
-  "track",
-  "park",
   "cricket",
-  "athletics",
-  "fitness_station",
 ]);
 
 const REJECTED_CLASSES = new Set([
@@ -29,30 +24,38 @@ const REJECTED_CLASSES = new Set([
   "waterway",
   "railway",
   "aeroway",
+  "building",
+  "amenity",
+  "residential",
 ]);
 
-const GROUND_KEYWORDS =
-  /\b(cricket|ground|stadium|maidan|gymkhana|sports|pitch|academy|turf|arena|oval|field|play\s*ground|playground|complex|club|box\s*cricket|nets|campus|university|college|school)\b/i;
+const REJECTED_KEYWORDS =
+  /\b(nightclub|bar|pub|lounge|restaurant|hotel|apartment|apartments|flat|flats|residency|society|road|marg|street|highway|lane|school|college|university|tennis|badminton|swimming|gym|fitness|garden|park)\b/i;
+
+const STRICT_CRICKET_KEYWORDS =
+  /\b(cricket|cricket\s+ground|cricket\s+stadium|stadium|maidan|gymkhana|sports\s+ground|box\s+cricket|cricket\s+turf|cricket\s+academy|cricket\s+pitch)\b/i;
 
 function isVerifiedCricketGround(place) {
   const cls = normalizeText(place.class || place.category || "");
   const type = normalizeText(place.type || "");
-  const name = (place.name || place.display_name || "").trim();
+  const sport = normalizeText(place.sport || "");
+  const name = (place.name || place.display_name?.split(",")[0] || "").trim();
   const typesList = (place.types || []).map(normalizeText);
 
+  if (sport.includes("cricket")) return true;
+  if (REJECTED_KEYWORDS.test(name) && !/\b(cricket|stadium|maidan|gymkhana)\b/i.test(name)) {
+    return false;
+  }
   if (VALID_GROUND_TYPES.has(type) || typesList.some((t) => VALID_GROUND_TYPES.has(t))) {
+    if (type === "pitch" && /\b(tennis|basketball|football|soccer|volleyball|badminton)\b/i.test(name)) {
+      return false;
+    }
     return true;
   }
-  if (place.sport && normalizeText(place.sport).includes("cricket")) {
-    return true;
-  }
-  if (REJECTED_CLASSES.has(cls) && !GROUND_KEYWORDS.test(name)) {
+  if (REJECTED_CLASSES.has(cls) && !STRICT_CRICKET_KEYWORDS.test(name)) {
     return false;
   }
-  if (cls === "amenity" && !GROUND_KEYWORDS.test(name)) {
-    return false;
-  }
-  return GROUND_KEYWORDS.test(name);
+  return STRICT_CRICKET_KEYWORDS.test(name);
 }
 
 const time = (iso) =>
@@ -75,10 +78,56 @@ const shortTime = (iso) =>
     })
     : "—";
 
+// Best slot for a ground: rank on the UNCLAMPED score (ties -> lower AQI). Returns null when there is no usable data.
+function topSlot(g) {
+  const rows = (g?.hourly_forecast ?? []).filter((h) => Number.isFinite(h?.predicted_aqi));
+  if (rows.length === 0) return null;
+  const key = (h) => (Number.isFinite(h.score_raw) ? h.score_raw : Number.isFinite(h.score) ? h.score : -Infinity);
+  return [...rows].sort((a, b) => key(b) - key(a) || a.predicted_aqi - b.predicted_aqi)[0];
+}
+
+const NO_DATA_COLOR = "#94a3b8";
+
+// H7: Normalize API payload so missing fields never crash the page with a TypeError
+function sanitizeApiResponse(raw) {
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.grounds)) {
+    throw new Error(raw?.error || raw?.message || "Unexpected server response.");
+  }
+  const grounds = raw.grounds
+    .filter((g) => g && typeof g === "object")
+    .map((g, idx) => ({
+      ...g,
+      ground_id: String(g.ground_id || `ground-${idx}`),
+      ground_name: String(g.ground_name || "Unnamed ground"),
+      lat: Number.isFinite(Number(g.lat)) ? Number(g.lat) : 0,
+      lon: Number.isFinite(Number(g.lon)) ? Number(g.lon) : 0,
+      college_distance_km: Number.isFinite(Number(g.college_distance_km))
+        ? Number(g.college_distance_km)
+        : 0,
+      trust: g.trust || "Model Only",
+      trust_reason: g.trust_reason || "",
+      station: g.station && typeof g.station === "object" ? g.station : null,
+      hourly_forecast: Array.isArray(g.hourly_forecast) ? g.hourly_forecast : [],
+    }));
+  const best =
+    raw.best_pick && typeof raw.best_pick === "object" && raw.best_pick.ground_name
+      ? raw.best_pick
+      : null;
+  return { ...raw, grounds, best_pick: best };
+}
+
 function age(iso) {
   if (!iso) return "No reading";
-  const m = Math.max(0, Math.round((Date.now() - new Date(iso)) / 60000));
-  return m < 60 ? `${m} min ago` : `${Math.floor(m / 60)} h ${m % 60} min ago`;
+  const parsed = new Date(iso).getTime();
+  if (Number.isNaN(parsed)) return "Unknown time";
+  const diffMin = Math.round((Date.now() - parsed) / 60000);
+  if (diffMin < -15) return "Invalid clock";
+  const m = Math.max(0, diffMin);
+  if (m < 60) return `${m} min ago`;
+  if (m < 24 * 60) return `${Math.floor(m / 60)} h ${m % 60} min ago`;
+  const days = Math.floor(m / (24 * 60));
+  const remH = Math.floor((m % (24 * 60)) / 60);
+  return `${days}d ${remH}h ago (Stale)`;
 }
 
 const aqiColor = (aqi) => {
@@ -116,10 +165,40 @@ const Badge = ({ trust }) => (
   </span>
 );
 
-// Case-insensitive search helper with optional local bias around a lat/lon
+// H9: Nominatim 1 req/sec serial queue + cache (respects OSM Nominatim usage policy)
+const _nominatimCache = new Map();
+let _nominatimQueue = Promise.resolve();
+let _lastNominatimTs = 0;
+
+async function nominatimFetch(url, timeoutMs = 7000) {
+  if (_nominatimCache.has(url)) {
+    return _nominatimCache.get(url);
+  }
+  const task = _nominatimQueue.then(async () => {
+    const waitMs = Math.max(0, 1100 - (Date.now() - _lastNominatimTs));
+    if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
+    _lastNominatimTs = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { signal: controller.signal });
+      if (!res.ok) throw new Error(`Nominatim returned ${res.status}`);
+      const json = await res.json();
+      if (_nominatimCache.size > 100) _nominatimCache.clear();
+      _nominatimCache.set(url, json);
+      return json;
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+  _nominatimQueue = task.catch(() => {});
+  return task;
+}
+
+// Case-insensitive search helper (button-click only; H8: requests English labels; H9: queued & cached)
 async function searchPlaces(query, biasLat = null, biasLon = null) {
   const normalized = normalizeText(query);
-  let url = `https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&limit=8&countrycodes=in&q=${encodeURIComponent(
+  let url = `https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&accept-language=en&limit=8&countrycodes=in&q=${encodeURIComponent(
     normalized
   )}`;
   if (biasLat != null && biasLon != null) {
@@ -130,9 +209,7 @@ async function searchPlaces(query, biasLat = null, biasLon = null) {
     const bottom = biasLat - delta;
     url += `&viewbox=${left},${top},${right},${bottom}&bounded=0`;
   }
-  const res = await fetch(url);
-  if (!res.ok) throw new Error("Location search failed.");
-  return res.json();
+  return nominatimFetch(url);
 }
 
 // Optional Ola Maps Places Autocomplete for smaller Indian turfs, school & local grounds
@@ -183,8 +260,8 @@ async function searchOlaMapsGrounds(query, biasLat, biasLon, filterGrounds = tru
   }
 }
 
-// Combined case-insensitive verified cricket ground search (Local Overpass + Ola Maps + Nominatim)
-async function searchVerifiedGrounds(query, biasLat, biasLon, cachedNearby = []) {
+// Combined case-insensitive verified cricket ground search (allowNominatim=false for live typing per H9)
+async function searchVerifiedGrounds(query, biasLat, biasLon, cachedNearby = [], allowNominatim = true) {
   const q = normalizeText(query);
   const matches = [];
   const seen = new Set();
@@ -202,11 +279,11 @@ async function searchVerifiedGrounds(query, biasLat, biasLon, cachedNearby = [])
       pushUnique({
         place_id: g.ground_id,
         name: g.ground_name,
-        display_name: `${g.ground_name} (${g.distance_km} km from college • Verified OSM)`,
+        display_name: `${g.ground_name} (${g.distance_km} km from college • Verified)`,
         lat: g.lat,
         lon: g.lon,
         type: "pitch",
-        source: "OSM Overpass",
+        source: "Verified Nearby",
       });
     }
   }
@@ -215,26 +292,23 @@ async function searchVerifiedGrounds(query, biasLat, biasLon, cachedNearby = [])
   const olaResults = await searchOlaMapsGrounds(q, biasLat, biasLon).catch(() => []);
   olaResults.forEach(pushUnique);
 
-  // 3. Nominatim filtered strictly through isVerifiedCricketGround
-  const nomResults = await searchPlaces(q, biasLat, biasLon).catch(() => []);
-  nomResults
-    .filter(isVerifiedCricketGround)
-    .forEach((p) => pushUnique({ ...p, source: "OpenStreetMap" }));
+  // 3. Nominatim ONLY on explicit button press (H9: no Nominatim autocomplete)
+  if (allowNominatim) {
+    const nomResults = await searchPlaces(q, biasLat, biasLon).catch(() => []);
+    nomResults
+      .filter(isVerifiedCricketGround)
+      .forEach((p) => pushUnique({ ...p, source: "OpenStreetMap" }));
+  }
 
   return matches.slice(0, 8);
 }
 
-// Verify whether a clicked map coordinate is on/near an actual sports/cricket venue (fast Nominatim reverse)
+// Verify whether a clicked map coordinate is on/near an actual sports/cricket venue (queued Nominatim reverse)
 async function verifyGroundAtCoordinate(lat, lon) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 6000);
   try {
-    const res = await fetch(
-      `https://nominatim.openstreetmap.org/reverse?format=json&zoom=18&addressdetails=1&lat=${lat}&lon=${lon}`,
-      { signal: controller.signal }
+    const json = await nominatimFetch(
+      `https://nominatim.openstreetmap.org/reverse?format=json&zoom=18&addressdetails=1&accept-language=en&lat=${lat}&lon=${lon}`
     );
-    if (!res.ok) return null;
-    const json = await res.json();
     const candidate = {
       class: json.class || json.category || "",
       type: json.type || json.addresstype || "",
@@ -250,19 +324,17 @@ async function verifyGroundAtCoordinate(lat, lon) {
       lat: Number(Number(json.lat ?? lat).toFixed(4)),
       lon: Number(Number(json.lon ?? lon).toFixed(4)),
     };
-  } finally {
-    clearTimeout(timer);
+  } catch {
+    return null;
   }
 }
 
 // Reverse-geocode lat/lon to a readable place name for Current Location
 async function reverseGeocode(lat, lon) {
   try {
-    const res = await fetch(
-      `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lon}`
+    const json = await nominatimFetch(
+      `https://nominatim.openstreetmap.org/reverse?format=json&accept-language=en&lat=${lat}&lon=${lon}`
     );
-    if (!res.ok) return "Current Location";
-    const json = await res.json();
     const parts = [
       json.address?.college ||
       json.address?.university ||
@@ -277,30 +349,26 @@ async function reverseGeocode(lat, lon) {
   }
 }
 
-// Auto-discover real cricket grounds & stadiums within ~15 km using fast bounded Nominatim + optional Ola Maps
+// Auto-discover real cricket grounds & stadiums within ~15 km (H9: queued 1 req/s Nominatim + Ola Maps)
 async function fetchNearbyCricketGrounds(lat, lon, radiusKm = 15) {
   const delta = radiusKm / 111; // ~0.135 deg for 15 km
   const viewbox = `${(lon - delta).toFixed(4)},${(lat + delta).toFixed(4)},${(lon + delta).toFixed(4)},${(lat - delta).toFixed(4)}`;
 
   const fetchBounded = async (term) => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 6000);
     try {
-      const url = `https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&limit=10&bounded=1&viewbox=${viewbox}&q=${encodeURIComponent(term)}`;
-      const res = await fetch(url, { signal: controller.signal });
-      return res.ok ? await res.json() : [];
+      const url = `https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&accept-language=en&limit=10&bounded=1&viewbox=${viewbox}&q=${encodeURIComponent(term)}`;
+      return await nominatimFetch(url);
     } catch {
       return [];
-    } finally {
-      clearTimeout(timer);
     }
   };
 
-  const [cricketRows, stadiumRows, olaGrounds, olaTurfs] = await Promise.all([
-    fetchBounded("cricket"),
-    fetchBounded("stadium"),
+  // Run Ola Maps in parallel; Nominatim calls automatically serialize at >=1.1s spacing via nominatimFetch
+  const [olaGrounds, olaTurfs, cricketRows, stadiumRows] = await Promise.all([
     searchOlaMapsGrounds("cricket ground", lat, lon).catch(() => []),
     searchOlaMapsGrounds("cricket stadium", lat, lon).catch(() => []),
+    fetchBounded("cricket"),
+    fetchBounded("stadium"),
   ]);
 
   const seen = new Set();
@@ -328,47 +396,43 @@ async function fetchNearbyCricketGrounds(lat, lon, radiusKm = 15) {
   return list.slice(0, 10);
 }
 
-// Builds sample comparison + forecast data for whatever grounds the user added
-function buildSampleData(college, grounds, hours) {
+// H10: Always generate today's timestamps & honour user's hours, maxKm, and maxSafeAqi in Demo/Sample mode
+function buildSampleData(college, grounds, hours, maxKm = 10, maxSafeAqi = 150) {
   const today = new Date();
+  const startH = Math.max(0, Math.min(23, Math.floor(hours.start)));
+  const endH = Math.max(startH + 1, Math.min(24, Math.floor(hours.end)));
   const mappedGrounds = grounds.map((g, idx) => {
-    const existing = mockData.grounds.find((m) => m.ground_id === g.ground_id);
-    if (existing) {
-      return {
-        ...existing,
-        ground_name: g.ground_name,
-        lat: g.lat,
-        lon: g.lon,
-        college_distance_km: distanceKm(college.lat, college.lon, g.lat, g.lon),
-        hourly_forecast: (existing.hourly_forecast ?? []).map((item, i) => ({
-          ...item,
-          rain_pct: item.rain_pct ?? (i === 2 ? 35 : 5),
-          humidity_pct: item.humidity_pct ?? 48 + i * 4,
-        })),
-      };
-    }
-
     const colDist = distanceKm(college.lat, college.lon, g.lat, g.lon);
-    const stationDist = Number((1.2 + (idx % 4) * 2.1).toFixed(1));
-    const trust = stationDist <= 3 ? "High" : stationDist <= 6 ? "Medium" : "Low";
-    const baseAqi = 115 + (idx * 17) % 60;
+    const stationDist = Number((1.2 + (idx % 4) * 2.4).toFixed(1));
+    const ageMin = 15 + idx * 55;
+    const trust =
+      stationDist <= 3 && ageMin <= 60
+        ? "High"
+        : stationDist <= 8 && ageMin <= 180
+          ? "Medium"
+          : "Low";
+    const trustWeight = trust === "High" ? 0.72 : trust === "Medium" ? 0.35 : 0.08;
+    const baseAqi = 95 + ((idx * 23) % 65);
 
     const hourly = [];
-    for (let h = hours.start; h < hours.end; h++) {
+    for (let h = startH; h < endH; h++) {
       const dt = new Date(today);
       dt.setHours(h, 0, 0, 0);
-      const offset = h === Math.floor((hours.start + hours.end) / 2) ? -14 : (h % 3) * 8;
+      const offset = h === Math.floor((startH + endH) / 2) ? -14 : (h % 3) * 8;
       const predictedAqi = Math.max(45, baseAqi + offset);
+      const scoreRaw = Number((100 - 0.25 * predictedAqi - 2.0 * colDist - 12.0 * (1 - trustWeight)).toFixed(2));
       hourly.push({
         hour: dt.toISOString(),
+        hour_ist: `${String(h).padStart(2, "0")}:00 IST`,
         model_pm25: Number((predictedAqi * 0.45).toFixed(1)),
         corrected_pm25: Number((predictedAqi * 0.48).toFixed(1)),
         predicted_aqi: predictedAqi,
-        temp_c: Number((26.5 - (h - hours.start) * 0.6).toFixed(1)),
-        wind_kmh: Number((10.5 + (h === hours.start + 1 ? 3.5 : 0.8)).toFixed(1)),
-        rain_pct: h === hours.start + 2 ? 35 : 5,
-        humidity_pct: Math.round(48 + (h - hours.start) * 4),
-        score: Number((100 - predictedAqi * 0.2 - stationDist * 1.5).toFixed(1)),
+        temp_c: Number((26.5 - (h - startH) * 0.6).toFixed(1)),
+        wind_kmh: Number((10.5 + (h === startH + 1 ? 3.5 : 0.8)).toFixed(1)),
+        rain_pct: h === startH + 2 ? 35 : 5,
+        humidity_pct: Math.round(48 + (h - startH) * 4),
+        score: Math.max(0, Math.min(100, scoreRaw)),
+        score_raw: scoreRaw,
       });
     }
 
@@ -378,52 +442,63 @@ function buildSampleData(college, grounds, hours) {
       lat: g.lat,
       lon: g.lon,
       college_distance_km: colDist,
+      forecast_status: "complete",
       station: {
         station_id: `sample-${idx + 1}`,
-        station_name: `Nearby Sample Station ${idx + 1}`,
+        station_name: `Sample Station ${idx + 1}`,
         lat: Number((g.lat + 0.008).toFixed(4)),
         lon: Number((g.lon + 0.008).toFixed(4)),
         distance_km: stationDist,
         pm25: Number((baseAqi * 0.52).toFixed(1)),
         aqi: baseAqi + 12,
         aqi_category: aqiCategory(baseAqi + 12),
-        last_reported: new Date(Date.now() - (25 + idx * 45) * 60000).toISOString(),
-        age_minutes: 25 + idx * 45,
+        reported_at: new Date(Date.now() - ageMin * 60000).toISOString(),
+        age_minutes: ageMin,
       },
       trust,
+      trust_weight: trustWeight,
       trust_reason:
         trust === "High"
-          ? `Sample station within ${stationDist} km and recently reported`
+          ? `Sample station ${stationDist} km away, reported ${ageMin} min ago`
           : trust === "Medium"
-            ? `Sample station is ${stationDist} km away`
-            : `Rough estimate: sample station is ${stationDist} km away`,
+            ? `Sample station ${stationDist} km away, reported ${ageMin} min ago`
+            : `Rough estimate: sample station ${stationDist} km away, reported ${ageMin} min ago`,
       hourly_forecast: hourly,
     };
   });
 
-  // Pick best ground/hour across all added grounds
-  let bestPick = null;
-  let bestScore = -Infinity;
-  mappedGrounds.forEach((g) => {
+  const eligible = mappedGrounds.filter((g) => g.college_distance_km <= maxKm);
+  const allSlots = [];
+  eligible.forEach((g) => {
     (g.hourly_forecast ?? []).forEach((h) => {
-      if (h.score > bestScore) {
-        bestScore = h.score;
-        bestPick = {
-          ground_id: g.ground_id,
-          ground_name: g.ground_name,
-          recommended_hour: h.hour,
-          predicted_aqi: h.predicted_aqi,
-          aqi_category: aqiCategory(h.predicted_aqi),
-          trust: g.trust,
-          note: `${g.trust_reason}. Calculated from sample preview data for your selected grounds.`,
-        };
-      }
+      allSlots.push({
+        ground_id: g.ground_id,
+        ground_name: g.ground_name,
+        recommended_hour: h.hour,
+        hour_ist: h.hour_ist,
+        predicted_aqi: h.predicted_aqi,
+        aqi_category: aqiCategory(h.predicted_aqi),
+        trust: g.trust,
+        score_raw: h.score_raw,
+        note: `${g.trust_reason}. Calculated from simulated sample data.`,
+      });
     });
   });
+  allSlots.sort((a, b) => b.score_raw - a.score_raw || a.predicted_aqi - b.predicted_aqi);
+  const safeSlots = allSlots.filter((s) => s.predicted_aqi <= maxSafeAqi);
+  const bestPick = safeSlots[0] || null;
+  const noSafeWindow = allSlots.length > 0 && safeSlots.length === 0;
+  const leastBad = noSafeWindow
+    ? [...allSlots].sort((a, b) => a.predicted_aqi - b.predicted_aqi)[0]
+    : null;
 
   return {
     generated_at: new Date().toISOString(),
+    forecast_status: "complete",
     best_pick: bestPick,
+    no_safe_window: noSafeWindow,
+    max_safe_aqi: maxSafeAqi,
+    least_bad_option: leastBad,
     grounds: mappedGrounds,
   };
 }
@@ -550,11 +625,11 @@ function ForecastLineChart({ forecast }) {
 function GroundComparisonBars({ grounds, limitAqi, modeLabel }) {
   if (!grounds || grounds.length === 0) return null;
   const rows = grounds.map((g) => {
-    const top = [...(g.hourly_forecast ?? [])].sort((a, b) => b.score - a.score)[0];
+    const top = topSlot(g);
     return {
       id: g.ground_id,
       name: g.ground_name.length > 16 ? g.ground_name.slice(0, 15) + "…" : g.ground_name,
-      aqi: top?.predicted_aqi ?? 0,
+      aqi: top ? top.predicted_aqi : null,
     };
   });
 
@@ -565,7 +640,7 @@ function GroundComparisonBars({ grounds, limitAqi, modeLabel }) {
   const padT = 22;
   const padB = 34;
   const chartH = h - padT - padB;
-  const maxVal = Math.max(limitAqi + 30, ...rows.map((r) => r.aqi), 150);
+  const maxVal = Math.max(limitAqi + 30, ...rows.map((r) => r.aqi ?? 0), 150);
 
   const yFor = (val) => padT + chartH - (val / maxVal) * chartH;
   const slotW = (w - padL - padR) / rows.length;
@@ -602,6 +677,18 @@ function GroundComparisonBars({ grounds, limitAqi, modeLabel }) {
         {rows.map((r, i) => {
           const cx = padL + i * slotW + slotW / 2;
           const x = cx - barW / 2;
+          if (r.aqi == null) {
+            return (
+              <g key={r.id}>
+                <text x={cx} y={padT + chartH - 8} textAnchor="middle" fontSize="11" fontWeight="700" fill={NO_DATA_COLOR}>
+                  No data
+                </text>
+                <text x={cx} y={h - 12} textAnchor="middle" fontSize="10" fontWeight="600" fill="#334155">
+                  {r.name}
+                </text>
+              </g>
+            );
+          }
           const y = yFor(r.aqi);
           const bh = Math.max(4, padT + chartH - y);
           return (
@@ -650,14 +737,9 @@ export default function App() {
     lat: 22.2904,
     lon: 70.7429,
   });
-  const [grounds, setGrounds] = useState(
-    mockData.grounds.map(({ ground_id, ground_name, lat, lon }) => ({
-      ground_id,
-      ground_name,
-      lat,
-      lon,
-    }))
-  );
+  // C4: Start with an empty grounds list in live mode; never pre-fill made-up mock grounds
+  const [grounds, setGrounds] = useState([]);
+  const [demoMode, setDemoMode] = useState(false);
 
   // Search states
   const [collegeQuery, setCollegeQuery] = useState("");
@@ -680,6 +762,38 @@ export default function App() {
   const [message, setMessage] = useState("");
   const [loading, setLoading] = useState(false);
 
+  // H5/H6: Request lifecycle refs to abort stale fetches and keep auto-refresh in sync
+  const requestIdRef = useRef(0);
+  const abortRef = useRef(null);
+  const findWindowRef = useRef(null);
+
+  function cancelInFlight() {
+    requestIdRef.current += 1;
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    setLoading(false);
+  }
+
+  // Combined College/Campus search (Ola Maps for typo-tolerant Indian search + Nominatim)
+  async function searchColleges(query) {
+    const q = normalizeText(query);
+    const [olaRes, nomRes] = await Promise.all([
+      searchOlaMapsGrounds(q, null, null, false).catch(() => []),
+      searchPlaces(q).catch(() => []),
+    ]);
+    const seen = new Set();
+    const merged = [];
+    for (const item of [...olaRes, ...nomRes]) {
+      const key = normalizeText(item.display_name || item.name);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      merged.push(item);
+    }
+    return merged.slice(0, 8);
+  }
+
   // 1. College Search
   async function handleCollegeSearch(e) {
     e?.preventDefault();
@@ -687,7 +801,7 @@ export default function App() {
     setCollegeSearching(true);
     setMessage("");
     try {
-      const results = await searchPlaces(collegeQuery.trim());
+      const results = await searchColleges(collegeQuery.trim());
       setCollegeResults(results);
       if (results.length === 0) {
         setMessage("No college found. Try adding the city name, or use Current Location.");
@@ -727,11 +841,43 @@ export default function App() {
         lon: item.lon,
       },
     ]);
+    setDemoMode(false);
     setData(null);
     setMessage("");
   }
 
+  function loadDemoSample() {
+    cancelInFlight();
+    const demoCollege = {
+      name: "Saurashtra University, Rajkot",
+      lat: 22.2904,
+      lon: 70.7429,
+    };
+    const demoGrounds = mockData.grounds.map(({ ground_id, ground_name, lat, lon }) => ({
+      ground_id,
+      ground_name,
+      lat,
+      lon,
+    }));
+    setCollege(demoCollege);
+    setGrounds(demoGrounds);
+    setDemoMode(true);
+    setData(
+      buildSampleData(
+        demoCollege,
+        demoGrounds,
+        hours,
+        maxKm,
+        PRACTICE_MODES[practiceMode].cautionMax
+      )
+    );
+    setMessage(
+      "DEMO MODE: Showing simulated sample data generated for today. Search your college and add real grounds for live AWS data."
+    );
+  }
+
   function selectCollege(place) {
+    cancelInFlight();
     const lat = Number(Number(place.lat).toFixed(4));
     const lon = Number(Number(place.lon).toFixed(4));
     setCollege({
@@ -743,6 +889,7 @@ export default function App() {
     setCollegeQuery("");
     setGrounds([]);
     setGroundResults([]);
+    setDemoMode(false);
     setData(null);
     setMessage("");
     loadSuggestedGrounds(lat, lon);
@@ -765,6 +912,7 @@ export default function App() {
         setCollegeQuery("");
         setGrounds([]);
         setGroundResults([]);
+        setDemoMode(false);
         setLocating(false);
         setData(null);
         loadSuggestedGrounds(lat, lon);
@@ -778,10 +926,10 @@ export default function App() {
     );
   }
 
-  // Debounced live autocomplete for College Search (case-insensitive, >= 3 chars)
+  // H9: Debounced live autocomplete for College Search uses Ola Maps ONLY (no Nominatim on keystroke)
   useEffect(() => {
     const q = normalizeText(collegeQuery);
-    if (q.length < 3) {
+    if (q.length < 3 || !OLA_MAPS_API_KEY) {
       setCollegeResults([]);
       return;
     }
@@ -789,7 +937,7 @@ export default function App() {
     const timer = setTimeout(async () => {
       setCollegeSearching(true);
       try {
-        const results = await searchPlaces(q);
+        const results = await searchOlaMapsGrounds(q, null, null, false);
         if (!cancelled) setCollegeResults(results);
       } catch {
         if (!cancelled) setCollegeResults([]);
@@ -803,7 +951,7 @@ export default function App() {
     };
   }, [collegeQuery]);
 
-  // Debounced live autocomplete for Verified Cricket Grounds (case-insensitive, >= 3 chars)
+  // H9: Debounced live autocomplete for Grounds uses local cache + Ola Maps ONLY (never Nominatim)
   useEffect(() => {
     const q = normalizeText(newName);
     if (q.length < 3 || !/[a-z]{3,}/.test(q)) {
@@ -814,7 +962,13 @@ export default function App() {
     const timer = setTimeout(async () => {
       setGroundSearching(true);
       try {
-        const results = await searchVerifiedGrounds(q, college.lat, college.lon, suggestedGrounds);
+        const results = await searchVerifiedGrounds(
+          q,
+          college.lat,
+          college.lon,
+          suggestedGrounds,
+          false
+        );
         if (!cancelled) setGroundResults(results);
       } catch {
         if (!cancelled) setGroundResults([]);
@@ -882,6 +1036,7 @@ export default function App() {
     ]);
     setGroundResults([]);
     setNewName("");
+    setDemoMode(false);
     setData(null);
     setMessage("");
   }
@@ -961,24 +1116,38 @@ export default function App() {
     }
   }
 
-  async function findWindow() {
+  async function findWindow(isAutoRefresh = false) {
     if (!grounds.length) return setMessage("Add at least one ground.");
-    if (hours.start >= hours.end) {
-      return setMessage("End hour must be after start hour.");
+    if (
+      !Number.isInteger(hours.start) ||
+      !Number.isInteger(hours.end) ||
+      hours.start < 0 ||
+      hours.end > 24 ||
+      hours.start >= hours.end
+    ) {
+      return setMessage("Pick valid hours between 0 and 24 (End hour must be after Start hour).");
     }
-    setMessage("");
-    setData(null);
-    if (!API_URL) {
-      setData(buildSampleData(college, grounds, hours));
+    if (!isAutoRefresh) setMessage("");
+    if (demoMode || !API_URL) {
+      setData(buildSampleData(college, grounds, hours, maxKm, PRACTICE_MODES[practiceMode].cautionMax));
       return setMessage(
-        "SAMPLE preview: showing simulated readings for your selected grounds until the backend API URL is connected."
+        "DEMO MODE: Showing simulated readings for today. Add real grounds with a connected backend for live data."
       );
     }
+
+    // H5: Abort previous request, enforce 15s timeout, and guard with monotonic request ID
+    cancelInFlight();
+    const reqId = requestIdRef.current;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
+
     setLoading(true);
     try {
       const res = await fetch(API_URL, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           college_name: college.name,
           college_lat: college.lat,
@@ -986,27 +1155,53 @@ export default function App() {
           max_travel_km: maxKm,
           window_start_hour: hours.start,
           window_end_hour: hours.end,
+          max_safe_aqi: PRACTICE_MODES[practiceMode].cautionMax,
           grounds,
         }),
       });
-      if (!res.ok) throw new Error(`Server returned ${res.status}`);
-      const json = await res.json();
-      if (!json.grounds) throw new Error(json.message || "Unexpected response");
-      setData(json);
+      const text = await res.text();
+      let json = null;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        json = null;
+      }
+      if (reqId !== requestIdRef.current) return;
+      if (!res.ok) {
+        throw new Error(json?.error || `Server returned ${res.status}`);
+      }
+      setData(sanitizeApiResponse(json));
+      setMessage("");
     } catch (err) {
-      setMessage(`Could not get results: ${err.message}`);
+      if (reqId !== requestIdRef.current) return;
+      const reason =
+        err.name === "AbortError"
+          ? "Request timed out after 15 seconds. Showing previous results if available."
+          : err.message;
+      setMessage(
+        isAutoRefresh
+          ? `Auto-refresh failed (${reason}). Keeping last loaded results.`
+          : `Could not get results: ${reason}`
+      );
     } finally {
-      setLoading(false);
+      clearTimeout(timeoutId);
+      if (reqId === requestIdRef.current) {
+        abortRef.current = null;
+        setLoading(false);
+      }
     }
   }
 
+  findWindowRef.current = findWindow;
+
+  // H6: 5-minute auto-refresh always reads the latest inputs via ref and never wipes existing results
   useEffect(() => {
-    if (!data || !API_URL) return;
+    if (!data || !API_URL || demoMode || grounds.length === 0) return;
     const id = setInterval(() => {
-      findWindow();
+      findWindowRef.current?.(true);
     }, 5 * 60 * 1000);
     return () => clearInterval(id);
-  }, [data, API_URL]);
+  }, [Boolean(data), API_URL, demoMode, grounds.length]);
 
   const best = data?.best_pick;
 
@@ -1019,15 +1214,15 @@ export default function App() {
     ? [...(data?.grounds ?? [])]
       .filter((g) => g.ground_id !== best.ground_id)
       .sort((a, b) => {
-        const topA = Math.max(...(a.hourly_forecast ?? []).map((h) => h.score ?? 0), -1);
-        const topB = Math.max(...(b.hourly_forecast ?? []).map((h) => h.score ?? 0), -1);
-        return topB - topA;
+        const sc = (g) => {
+          const t = topSlot(g);
+          return t ? (Number.isFinite(t.score_raw) ? t.score_raw : t.score ?? -Infinity) : -Infinity;
+        };
+        return sc(b) - sc(a);
       })[0]
     : null;
 
-  const runnerUpTop = runnerUpGround
-    ? [...(runnerUpGround.hourly_forecast ?? [])].sort((a, b) => b.score - a.score)[0]
-    : null;
+  const runnerUpTop = runnerUpGround ? topSlot(runnerUpGround) : null;
 
   return (
     <main>
@@ -1074,6 +1269,40 @@ export default function App() {
           )}
         </div>
       </header>
+
+      {demoMode && (
+        <section
+          className="card"
+          role="status"
+          style={{ borderLeft: "5px solid #0284c7", background: "#f0f9ff" }}
+        >
+          <strong style={{ color: "#0369a1" }}>SAMPLE / DEMO DATA</strong> — These readings and grounds
+          are simulated for today&apos;s hours and your travel limit. Search a college and add real grounds
+          for live AWS readings.
+        </section>
+      )}
+
+      {data?.no_safe_window && (
+        <section
+          className="card"
+          role="alert"
+          style={{ borderLeft: "5px solid #dc2626", background: "#fef2f2" }}
+        >
+          <h2 style={{ color: "#991b1b", marginTop: 0 }}>No safe window in this time range</h2>
+          <p style={{ margin: "4px 0" }}>
+            Every hour you selected is above the AQI limit for{" "}
+            <strong>{PRACTICE_MODES[practiceMode].label}</strong> (AQI {data.max_safe_aqi}).
+            We are not recommending a slot. Try another day, a later time, or indoor drills.
+          </p>
+          {data.least_bad_option && (
+            <p style={{ margin: "4px 0", color: "#7f1d1d" }}>
+              For reference only, the lowest reading was AQI{" "}
+              <strong>{data.least_bad_option.predicted_aqi}</strong> at{" "}
+              {data.least_bad_option.ground_name}, {data.least_bad_option.hour_ist}.
+            </p>
+          )}
+        </section>
+      )}
 
       {best && (
         <section className="card best-card">
@@ -1264,29 +1493,37 @@ export default function App() {
             </div>
 
             <label>
-              From Hour (0–23)
-              <input
-                type="number"
-                min="0"
-                max="23"
+              From Hour (IST)
+              <select
                 value={hours.start}
-                onChange={(e) =>
-                  setHours({ ...hours, start: Number(e.target.value) })
-                }
-              />
+                onChange={(e) => {
+                  const nextStart = Number(e.target.value);
+                  setHours({
+                    start: nextStart,
+                    end: hours.end <= nextStart ? Math.min(24, nextStart + 1) : hours.end,
+                  });
+                }}
+              >
+                {Array.from({ length: 24 }, (_, h) => (
+                  <option key={h} value={h}>
+                    {String(h).padStart(2, "0")}:00
+                  </option>
+                ))}
+              </select>
             </label>
 
             <label>
-              To Hour (0–23)
-              <input
-                type="number"
-                min="0"
-                max="23"
+              To Hour (IST)
+              <select
                 value={hours.end}
-                onChange={(e) =>
-                  setHours({ ...hours, end: Number(e.target.value) })
-                }
-              />
+                onChange={(e) => setHours({ ...hours, end: Number(e.target.value) })}
+              >
+                {Array.from({ length: 24 }, (_, idx) => idx + 1).map((h) => (
+                  <option key={h} value={h} disabled={h <= hours.start}>
+                    {String(h).padStart(2, "0")}:00
+                  </option>
+                ))}
+              </select>
             </label>
 
             <label className="full-width">
@@ -1307,7 +1544,15 @@ export default function App() {
                     key={key}
                     type="button"
                     className={`mode-btn ${practiceMode === key ? "active" : ""}`}
-                    onClick={() => setPracticeMode(key)}
+                    onClick={() => {
+                      if (key !== practiceMode) {
+                        setPracticeMode(key);
+                        if (data) {
+                          setData(null);
+                          setMessage("Practice mode changed. Click 'Find best window' to refresh the recommendation.");
+                        }
+                      }
+                    }}
                   >
                     {cfg.label}
                     <small>{cfg.sub}</small>
@@ -1334,7 +1579,7 @@ export default function App() {
                 </button>
               </form>
               <span className="hint-text">
-                Searches near your selected college. Or use "Pin on Map" above the map.
+                Searches near your selected college. Or use "Verify Spot on Map" above the map.
               </span>
 
               {groundResults.length > 0 && (
@@ -1402,7 +1647,19 @@ export default function App() {
               Grounds to Compare ({grounds.length}/5)
             </h3>
             {grounds.length === 0 ? (
-              <p className="hint-text">No grounds added yet.</p>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <p className="hint-text" style={{ margin: 0 }}>
+                  No grounds added yet. Search above or click "Find Nearby Grounds".
+                </p>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ padding: "4px 10px", fontSize: "0.78rem" }}
+                  onClick={loadDemoSample}
+                >
+                  Load Demo Data
+                </button>
+              </div>
             ) : (
               <ul className="grounds-list">
                 {grounds.map((g) => (
@@ -1502,6 +1759,21 @@ export default function App() {
         </section>
       </div>
 
+      {data && data.forecast_status && data.forecast_status !== "complete" && (
+        <section
+          className="card"
+          role="alert"
+          style={{ borderLeft: "5px solid #d97706", background: "#fffbeb" }}
+        >
+          <strong>
+            {data.forecast_status === "unavailable"
+              ? "No forecast data could be loaded."
+              : "Some forecast hours are missing."}
+          </strong>{" "}
+          Grounds without data show “No data” below. They are not rated as safe or unsafe. Try again in a few minutes.
+        </section>
+      )}
+
       {data && (
         <section className="card" id = "comparison">
           <h2 className="card-title">Ground Comparison</h2>
@@ -1522,9 +1794,9 @@ export default function App() {
           )}
           <div className="bento-ground-grid">
             {data.grounds.map((g) => {
-              const top = [...(g.hourly_forecast ?? [])].sort((a, b) => b.score - a.score)[0];
-              const aqi = top?.predicted_aqi ?? 0;
-              const pct = Math.min(100, Math.round((aqi / 300) * 100));
+              const top = topSlot(g);
+              const aqi = top ? top.predicted_aqi : null;
+              const pct = aqi == null ? 0 : Math.min(100, Math.round((aqi / 300) * 100));
               return (
                 <div key={g.ground_id} className="bento-ground-card">
                   <div className="bento-ground-top">
@@ -1538,14 +1810,18 @@ export default function App() {
                   </div>
                   <div className="pill-meter-row">
                     <div className="pill-meter-labels">
-                      <span>Predicted AQI: {aqi}</span>
-                      <span>{aqiCategory(aqi)}</span>
+                      <span>{aqi == null ? "Predicted AQI: No data" : `Predicted AQI: ${aqi}`}</span>
+                      <span style={aqi == null ? { color: NO_DATA_COLOR } : undefined}>
+                        {aqi == null ? "No data" : aqiCategory(aqi)}
+                      </span>
                     </div>
                     <div className="pill-meter-track">
-                      <div
-                        className="pill-meter-fill"
-                        style={{ width: `${pct}%`, background: aqiColor(aqi) }}
-                      />
+                      {aqi != null && (
+                        <div
+                          className="pill-meter-fill"
+                          style={{ width: `${pct}%`, background: aqiColor(aqi) }}
+                        />
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1567,9 +1843,7 @@ export default function App() {
               </thead>
               <tbody>
                 {data.grounds.map((g) => {
-                  const top = [...(g.hourly_forecast ?? [])].sort(
-                    (a, b) => b.score - a.score
-                  )[0];
+                  const top = topSlot(g);
                   return (
                     <tr key={g.ground_id}>
                       <td>
@@ -1625,7 +1899,7 @@ export default function App() {
           <h2 className="card-title">Hourly Forecast Timeline</h2>
           {data.grounds.map((g) => {
             const forecast = g.hourly_forecast ?? [];
-            const topScore = Math.max(...forecast.map((h) => h.score ?? 0), -1);
+            const bestHour = topSlot(g)?.hour;
             return (
               <div key={g.ground_id} className="forecast-ground-block">
                 <div className="forecast-ground-header">
@@ -1638,9 +1912,9 @@ export default function App() {
                   <>
                     <div className="forecast-strip">
                       {forecast.map((h) => {
-                        const isBest = h.score === topScore;
-                        const color = aqiColor(h.predicted_aqi);
                         const overLimit = h.predicted_aqi > PRACTICE_MODES[practiceMode].cautionMax;
+                        const isBest = h.hour === bestHour && !overLimit;
+                        const color = aqiColor(h.predicted_aqi);
                         const barWidth = Math.min(
                           100,
                           Math.round((h.predicted_aqi / 300) * 100)
