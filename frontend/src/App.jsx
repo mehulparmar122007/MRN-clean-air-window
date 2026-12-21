@@ -1176,6 +1176,7 @@ export default function App() {
   }
 
   async function findWindow(isAutoRefresh = false) {
+    const auto = isAutoRefresh === true;
     if (!grounds.length) return setMessage("Add at least one ground.");
     if (
       !Number.isInteger(hours.start) ||
@@ -1186,7 +1187,7 @@ export default function App() {
     ) {
       return setMessage("Pick valid hours between 0 and 24 (End hour must be after Start hour).");
     }
-    if (!isAutoRefresh) setMessage("");
+    if (!auto) setMessage("");
     if (demoMode || !API_URL) {
       setData(buildSampleData(college, grounds, hours, maxKm, PRACTICE_MODES[practiceMode].cautionMax));
       return setMessage(
@@ -1244,7 +1245,7 @@ export default function App() {
           ? "Request timed out after 15 seconds. Showing previous results if available."
           : err.message;
       setMessage(
-        isAutoRefresh
+        auto
           ? `Auto-refresh failed (${reason}). Keeping last loaded results.`
           : `Could not get results: ${reason}`
       );

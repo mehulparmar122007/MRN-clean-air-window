@@ -3,6 +3,8 @@
 import json
 import os
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
@@ -32,9 +34,14 @@ except ImportError:
         save_station_and_reading,
     )
 
-from shared import compute_cpcb_aqi, geo_bucket, haversine_km
+from shared import compute_cpcb_aqi, forecast_cell_id, geo_bucket, haversine_km
 
-CLUSTER_REUSE_KM = 5.0
+CLUSTER_REUSE_KM = 10.0
+MAX_CENTERS_PER_RUN = 12
+MAX_STATIONS_PER_RUN = 30
+MAX_CELLS_PER_RUN = 25
+SOFT_TIME_BUDGET_SEC = 85.0
+FORECAST_TTL_SECONDS = 4 * 24 * 3600
 
 
 def _cluster_search_centers(grounds: List[Dict[str, Any]]) -> List[Dict[str, float]]:
@@ -52,50 +59,69 @@ def _collect_station_readings(
     api_key: str,
     fetched_at: str,
     errors: List[str],
+    deadline: float,
 ) -> List[Dict[str, Any]]:
-    """Discover unique stations around grounds, fetch latest readings, and compute CPCB AQI."""
+    """Discover unique stations around grounds in parallel and compute CPCB AQI."""
     if not api_key:
         errors.append("OPENAQ_API_KEY is not set; skipping OpenAQ ingestion.")
         return []
 
+    centers = _cluster_search_centers(grounds)[:MAX_CENTERS_PER_RUN]
     unique_locations: Dict[int, Dict[str, Any]] = {}
-    for center in _cluster_search_centers(grounds):
-        try:
-            for loc in fetch_openaq_locations(center["lat"], center["lon"], api_key, radius_m=25000):
-                loc_id = loc.get("id")
-                if loc_id is not None:
-                    unique_locations[int(loc_id)] = loc
-        except Exception as exc:
-            errors.append(f"OpenAQ locations failed for ({center['lat']}, {center['lon']}): {exc}")
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futs = {
+            pool.submit(fetch_openaq_locations, c["lat"], c["lon"], api_key, 25000): c
+            for c in centers
+        }
+        for fut in as_completed(futs):
+            c = futs[fut]
+            try:
+                for loc in fut.result():
+                    loc_id = loc.get("id")
+                    if loc_id is not None:
+                        unique_locations[int(loc_id)] = loc
+            except Exception as exc:
+                errors.append(f"OpenAQ locations failed for ({c['lat']}, {c['lon']}): {exc}")
+
+    def _fetch_one(loc_id: int, loc_meta: Dict[str, Any]):
+        latest_rows = fetch_openaq_latest(loc_id, api_key)
+        parsed = extract_station_pollutants(loc_meta, latest_rows)
+        if not parsed:
+            return None
+        aqi_info = compute_cpcb_aqi(parsed["pollutants"])
+        return {
+            **parsed,
+            "geo_bucket": geo_bucket(parsed["lat"], parsed["lon"]),
+            "aqi": aqi_info["aqi"],
+            "aqi_category": aqi_info["category"],
+            "dominant_pollutant": aqi_info["dominant_pollutant"],
+            "meets_cpcb_3_pollutant_rule": aqi_info["meets_cpcb_3_pollutant_rule"],
+            "aqi_basis": aqi_info["aqi_basis"],
+            "fetched_at": fetched_at,
+        }
 
     records: List[Dict[str, Any]] = []
-    for loc_id, loc_meta in unique_locations.items():
-        try:
-            latest_rows = fetch_openaq_latest(loc_id, api_key)
-            parsed = extract_station_pollutants(loc_meta, latest_rows)
-            if not parsed:
-                continue
-            aqi_info = compute_cpcb_aqi(parsed["pollutants"])
-            records.append(
-                {
-                    **parsed,
-                    "geo_bucket": geo_bucket(parsed["lat"], parsed["lon"]),
-                    "aqi": aqi_info["aqi"],
-                    "aqi_category": aqi_info["category"],
-                    "dominant_pollutant": aqi_info["dominant_pollutant"],
-                    "meets_cpcb_3_pollutant_rule": aqi_info["meets_cpcb_3_pollutant_rule"],
-                    "aqi_basis": aqi_info["aqi_basis"],
-                    "fetched_at": fetched_at,
-                }
-            )
-        except Exception as exc:
-            errors.append(f"OpenAQ latest failed for station {loc_id}: {exc}")
+    targets = list(unique_locations.items())[:MAX_STATIONS_PER_RUN]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = {pool.submit(_fetch_one, lid, meta): lid for lid, meta in targets}
+        for fut in as_completed(futs):
+            if time.monotonic() > deadline:
+                errors.append("Stopped station fetch early to stay inside Lambda timeout.")
+                break
+            lid = futs[fut]
+            try:
+                rec = fut.result()
+                if rec:
+                    records.append(rec)
+            except Exception as exc:
+                errors.append(f"OpenAQ latest failed for station {lid}: {exc}")
 
     return records
 
 
 def run_ingestion(dry_run: bool = False) -> Dict[str, Any]:
     """Run full ingestion pipeline; when dry_run=True, skips DynamoDB writes and returns preview."""
+    deadline = time.monotonic() + SOFT_TIME_BUDGET_SEC
     fetched_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     errors: List[str] = []
     grounds = load_grounds(dry_run=dry_run)
@@ -104,7 +130,7 @@ def run_ingestion(dry_run: bool = False) -> Dict[str, Any]:
         return {"fetched_at": fetched_at, "grounds_count": 0, "stations_saved": 0, "forecasts_saved": 0, "errors": errors}
 
     api_key = os.environ.get("OPENAQ_API_KEY", "").strip()
-    station_records = _collect_station_readings(grounds, api_key, fetched_at, errors)
+    station_records = _collect_station_readings(grounds, api_key, fetched_at, errors, deadline)
 
     stations_saved = 0
     if not dry_run:
@@ -117,21 +143,42 @@ def run_ingestion(dry_run: bool = False) -> Dict[str, Any]:
 
     forecasts_saved = 0
     forecast_previews: List[Dict[str, Any]] = []
+    # C3: forecasts are keyed by ROUNDED COORDINATES (~1 km), not by user-chosen ground_id,
+    # so callers cannot overwrite each other and many grounds in one area share one fetch.
+    cells: Dict[str, Dict[str, Any]] = {}
     for ground in grounds:
-        try:
-            hourly_rows = fetch_openmeteo_hourly(ground["lat"], ground["lon"], forecast_days=3)
-            if dry_run:
-                forecast_previews.append(
-                    {
-                        "ground_id": ground["ground_id"],
-                        "hours_count": len(hourly_rows),
-                        "sample_hour": hourly_rows[0] if hourly_rows else None,
-                    }
-                )
-            else:
-                forecasts_saved += save_forecasts(ground["ground_id"], hourly_rows)
-        except Exception as exc:
-            errors.append(f"Forecast failed for {ground['ground_id']}: {exc}")
+        cells.setdefault(forecast_cell_id(ground["lat"], ground["lon"]), ground)
+    if len(cells) > MAX_CELLS_PER_RUN:
+        errors.append(
+            f"{len(cells)} forecast cells found; refreshing first {MAX_CELLS_PER_RUN} to stay within Lambda timeout."
+        )
+    expires_at = int(datetime.now(timezone.utc).timestamp()) + FORECAST_TTL_SECONDS
+    cell_items = list(cells.items())[:MAX_CELLS_PER_RUN]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = {
+            pool.submit(fetch_openmeteo_hourly, g["lat"], g["lon"], 3): cell_id
+            for cell_id, g in cell_items
+        }
+        for fut in as_completed(futs):
+            if time.monotonic() > deadline:
+                errors.append("Stopped forecast fetch early to stay inside Lambda timeout.")
+                break
+            cell_id = futs[fut]
+            try:
+                hourly_rows = fut.result()
+                if dry_run:
+                    forecast_previews.append(
+                        {
+                            "ground_id": cell_id,
+                            "hours_count": len(hourly_rows),
+                            "sample_hour": hourly_rows[0] if hourly_rows else None,
+                        }
+                    )
+                else:
+                    stamped = [{**row, "ttl": expires_at} for row in hourly_rows]
+                    forecasts_saved += save_forecasts(cell_id, stamped)
+            except Exception as exc:
+                errors.append(f"Forecast failed for {cell_id}: {exc}")
 
     result: Dict[str, Any] = {
         "dry_run": dry_run,
