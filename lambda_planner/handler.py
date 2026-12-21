@@ -12,9 +12,9 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from shared import (
-    compute_blended_bias_ratio, compute_cpcb_aqi, correct_pm25_for_hour,
-    evaluate_trust, geo_bucket, haversine_km, neighbor_geo_buckets,
-    pm25_to_cpcb_aqi, score_practice_window, sports_advisory,
+    compute_blended_bias_ratio, correct_pm25_for_hour, evaluate_trust,
+    geo_bucket, haversine_km, neighbor_geo_buckets, pm25_to_cpcb_aqi,
+    score_practice_window, sports_advisory,
 )
 
 logger = logging.getLogger()
@@ -22,7 +22,7 @@ logger.setLevel(logging.INFO)
 IST = ZoneInfo("Asia/Kolkata")
 UTC = timezone.utc
 MAX_GROUNDS = 5
-MAX_STATIONS = 100
+MAX_STATIONS = 10
 MAX_REQUESTS_PER_MINUTE = 30
 
 
@@ -186,61 +186,14 @@ def _parse_utc(value):
     return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
 
 
-def _fetch_and_cache_stations(ground, now):
-    api_key = os.environ.get("OPENAQ_API_KEY", "").strip()
-    if not api_key:
-        return False
-    try:
-        from lambda_fetcher.clients import (
-            extract_station_pollutants, fetch_openaq_latest, fetch_openaq_locations,
-        )
-    except ImportError:
-        from clients import (
-            extract_station_pollutants, fetch_openaq_latest, fetch_openaq_locations,
-        )
-    fetched_at = now.replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    stations_table = _table("DYNAMODB_STATIONS_TABLE", "ClearAirStations")
-    readings_table = _table("DYNAMODB_READINGS_TABLE", "ClearAirStationReadings")
-    saved_any = False
-    for loc in fetch_openaq_locations(ground["lat"], ground["lon"], api_key, radius_m=25000):
-        loc_id = loc.get("id")
-        if loc_id is None:
-            continue
-        try:
-            latest_rows = fetch_openaq_latest(int(loc_id), api_key)
-            parsed = extract_station_pollutants(loc, latest_rows)
-            if not parsed:
-                continue
-            aqi_info = compute_cpcb_aqi(parsed["pollutants"])
-            bucket = geo_bucket(parsed["lat"], parsed["lon"])
-            stations_table.put_item(Item=_ddb_safe({
-                "geo_bucket": bucket, "station_id": parsed["station_id"],
-                "station_name": parsed["station_name"], "lat": parsed["lat"],
-                "lon": parsed["lon"], "last_reported_at": parsed["reported_at"],
-            }))
-            reading_item = {
-                "station_id": parsed["station_id"], "reported_at": parsed["reported_at"],
-                "station_name": parsed["station_name"], "lat": parsed["lat"],
-                "lon": parsed["lon"], "aqi": aqi_info["aqi"],
-                "aqi_category": aqi_info["category"],
-                "dominant_pollutant": aqi_info["dominant_pollutant"],
-                "meets_cpcb_3_pollutant_rule": aqi_info["meets_cpcb_3_pollutant_rule"],
-                "aqi_basis": aqi_info["aqi_basis"], "fetched_at": fetched_at,
-                **parsed["pollutants"],
-            }
-            readings_table.put_item(Item=_ddb_safe(reading_item))
-            saved_any = True
-        except Exception:
-            logger.warning("On-demand OpenAQ fetch failed for station %s", loc_id)
-    return saved_any
-
-
-def _collect_observations(ground, now, allow_on_demand=True):
+def _collect_observations(ground, now):
     observations, station_views = [], []
     for meta in _query_stations(ground["lat"], ground["lon"]):
         distance = haversine_km(ground["lat"], ground["lon"], float(meta["lat"]), float(meta["lon"]))
-        if distance > 20:
+
+        if distance > 500:
             continue
+
         reading = _latest_reading(meta["station_id"])
         if not reading or reading.get("pm25") is None:
             continue
@@ -256,12 +209,6 @@ def _collect_observations(ground, now, allow_on_demand=True):
                                   "trust_weight": trust_result["weight"], "trust_reason": trust_result["reason"]})
         except (ValueError, TypeError, KeyError):
             logger.warning("Ignoring invalid station reading for %s", meta.get("station_id"))
-    if not station_views and allow_on_demand:
-        try:
-            if _fetch_and_cache_stations(ground, now):
-                return _collect_observations(ground, now, allow_on_demand=False)
-        except Exception:
-            logger.exception("On-demand OpenAQ lookup failed for %s", ground["ground_id"])
     station_views.sort(key=lambda s: s["distance_km"])
     return observations, station_views
 
@@ -315,7 +262,7 @@ def _plan_ground(ground, data, slots, now):
     if stations:
         primary = stations[0]
         tier = primary["trust"] if len(stations) == 1 else max(stations, key=lambda s: s["trust_weight"])["trust"]
-        reason = f"{len(stations)} active station(s) within 20 km; closest is {primary['distance_km']:.1f} km away."
+        reason = f"{len(stations)} active station(s); closest is {primary['distance_km']:.1f} km away."
         station = {**primary, "pm25": float(primary["pm25"])}
     else:
         trust_result = evaluate_trust(None, None)
