@@ -26,3 +26,6 @@ npm-debug.log*
 Thumbs.db
 .vscode/
 .idea/
+
+# Personal career documents (never publish)
+career/

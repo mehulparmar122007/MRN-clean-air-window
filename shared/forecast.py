@@ -62,23 +62,35 @@ def correct_pm25_for_hour(
     return round(max(0.0, model_pm25) * effective_ratio, 2)
 
 
-def score_practice_window(
+def raw_practice_score(
     predicted_aqi: float,
     college_distance_km: float,
     trust_weight: float,
 ) -> float:
     """
-    Score a (ground, hour) practice slot on a 0..100 scale (higher = better).
+    Unclamped practice score (can go below 0). Use this for RANKING so that bad hours
+    never tie at 0 and lose their order.
 
-    Formula:
-      score = clamp(100 - 0.25 * predicted_aqi - 2.0 * college_distance_km - 12.0 * (1 - w), 0, 100)
+      raw = 100 - 0.25 * predicted_aqi - 2.0 * college_distance_km - 12.0 * (1 - w)
     """
     w = _clamp(float(trust_weight), 0.0, 1.0)
-    raw_score = (
+    return round(
         100.0
         - 0.25 * max(0.0, float(predicted_aqi))
         - 2.0 * max(0.0, float(college_distance_km))
-        - 12.0 * (1.0 - w)
+        - 12.0 * (1.0 - w),
+        2,
     )
-    return round(_clamp(raw_score, 0.0, 100.0), 2)
+
+
+def score_practice_window(
+    predicted_aqi: float,
+    college_distance_km: float,
+    trust_weight: float,
+) -> float:
+    """Display score on a 0..100 scale (higher = better). Do NOT sort on this; use raw_practice_score."""
+    return round(
+        _clamp(raw_practice_score(predicted_aqi, college_distance_km, trust_weight), 0.0, 100.0),
+        2,
+    )
 

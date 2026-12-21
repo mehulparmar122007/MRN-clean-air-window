@@ -40,6 +40,15 @@ def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return round(EARTH_RADIUS_KM * c, 2)
 
 
+def forecast_cell_id(lat: float, lon: float) -> str:
+    """Stable forecast cache key from coordinates rounded to 2 decimals (~1 km).
+
+    Used instead of a caller-chosen ground_id so nobody can overwrite another user's
+    forecast, and so nearby grounds share one cached forecast.
+    """
+    return f"cell-{round(float(lat), 2):.2f}_{round(float(lon), 2):.2f}"
+
+
 def _cell_indices(lat: float, lon: float) -> Tuple[int, int]:
     return math.floor(lat / GRID_STEP_DEG), math.floor(lon / GRID_STEP_DEG)
 
@@ -51,12 +60,15 @@ def geo_bucket(lat: float, lon: float) -> str:
 
 
 def neighbor_geo_buckets(lat: float, lon: float) -> List[str]:
-    """Return the 3x3 neighboring geo_bucket keys covering >= 20 km around (lat, lon)."""
+    """Return the 3x3 neighboring geo_bucket keys, center cell (0, 0) first."""
     lat_idx, lon_idx = _cell_indices(lat, lon)
+    offsets = sorted(
+        [(d_lat, d_lon) for d_lat in (-1, 0, 1) for d_lon in (-1, 0, 1)],
+        key=lambda pair: abs(pair[0]) + abs(pair[1]),
+    )
     buckets: List[str] = []
-    for d_lat in (-1, 0, 1):
-        for d_lon in (-1, 0, 1):
-            b_lat = (lat_idx + d_lat) * GRID_STEP_DEG
-            b_lon = (lon_idx + d_lon) * GRID_STEP_DEG
-            buckets.append(f"{b_lat:.2f}_{b_lon:.2f}")
+    for d_lat, d_lon in offsets:
+        b_lat = (lat_idx + d_lat) * GRID_STEP_DEG
+        b_lon = (lon_idx + d_lon) * GRID_STEP_DEG
+        buckets.append(f"{b_lat:.2f}_{b_lon:.2f}")
     return buckets
