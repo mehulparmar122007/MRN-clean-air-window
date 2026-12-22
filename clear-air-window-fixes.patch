@@ -1,0 +1,1667 @@
+diff --git a/frontend/src/App.jsx b/frontend/src/App.jsx
+index efe1bda..130fbe9 100644
+--- a/frontend/src/App.jsx
++++ b/frontend/src/App.jsx
+@@ -124,13 +124,16 @@ function sanitizeApiResponse(raw) {
+       trust: g.trust || "Model Only",
+       trust_reason: g.trust_reason || "",
+       station: g.station && typeof g.station === "object" ? g.station : null,
++      station_lookup: g.station_lookup && typeof g.station_lookup === "object" ? g.station_lookup : null,
++      model_estimate: g.model_estimate && typeof g.model_estimate === "object" ? g.model_estimate : null,
+       hourly_forecast: Array.isArray(g.hourly_forecast) ? g.hourly_forecast : [],
+     }));
+   const best =
+     raw.best_pick && typeof raw.best_pick === "object" && raw.best_pick.ground_name
+       ? raw.best_pick
+       : null;
+-  return { ...raw, grounds, best_pick: best };
++  const warnings = Array.isArray(raw.warnings) ? raw.warnings.filter((w) => typeof w === "string") : [];
++  return { ...raw, grounds, best_pick: best, warnings };
+ }
+ 
+ function age(iso) {
+@@ -147,6 +150,25 @@ function age(iso) {
+   return `${days}d ${remH}h ago (Stale)`;
+ }
+ 
++// "Current PM2.5": a real station value when we have one, otherwise the weather-model estimate
++// (clearly labelled), so the cell is never an unexplained dash.
++function currentPm25(g) {
++  if (g?.station?.pm25 != null) {
++    const note = g.station.stale ? "µg/m³ · stale" : g.station.distant ? "µg/m³ · distant station" : "µg/m³";
++    return { value: g.station.pm25, note, isModel: false };
++  }
++  if (g?.model_estimate?.pm25 != null) {
++    return { value: g.model_estimate.pm25, note: "µg/m³ · model estimate", isModel: true };
++  }
++  return { value: "—", note: "", isModel: false };
++}
++
++function stationDistanceText(g) {
++  if (g?.station) return `${g.station.distance_km} km${g.station.distant ? " (distant)" : ""}`;
++  const km = g?.station_lookup?.searched_km;
++  return km ? `None within ${km} km` : "—";
++}
++
+ const aqiColor = (aqi) => {
+   if (aqi <= 50) return "#16a34a";
+   if (aqi <= 100) return "#65a30d";
+@@ -1195,12 +1217,12 @@ export default function App() {
+       );
+     }
+ 
+-    // H5: Abort previous request, enforce 15s timeout, and guard with monotonic request ID
++    // H5: Abort previous request, enforce 30s timeout (live station search can take a few seconds), and guard with monotonic request ID
+     cancelInFlight();
+     const reqId = requestIdRef.current;
+     const controller = new AbortController();
+     abortRef.current = controller;
+-    const timeoutId = setTimeout(() => controller.abort(), 15000);
++    const timeoutId = setTimeout(() => controller.abort(), 30000);
+ 
+     setLoading(true);
+     try {
+@@ -1236,13 +1258,14 @@ export default function App() {
+         }
+         throw new Error(json?.error || `Request error (${res.status})`);
+       }
+-      setData(sanitizeApiResponse(json));
+-      setMessage("");
++      const clean = sanitizeApiResponse(json);
++      setData(clean);
++      setMessage(clean.warnings.join(" "));
+     } catch (err) {
+       if (reqId !== requestIdRef.current) return;
+       const reason =
+         err.name === "AbortError"
+-          ? "Request timed out after 15 seconds. Showing previous results if available."
++          ? "The request took longer than 30 seconds (the air-quality service may be slow). Please try again."
+           : err.message;
+       setMessage(
+         auto
+@@ -1441,7 +1464,7 @@ export default function App() {
+                       Travel: <strong>{winnerGround.college_distance_km} km</strong>
+                     </span>
+                     <span>
+-                      Station: <strong>{winnerGround.station?.distance_km ?? "—"} km away</strong>
++                      Station: <strong>{winnerGround.station ? `${winnerGround.station.distance_km} km away` : "none found"}</strong>
+                     </span>
+                     <span>
+                       Trust: <strong>{winnerGround.trust}</strong>
+@@ -1460,7 +1483,7 @@ export default function App() {
+                       Travel: <strong>{runnerUpGround.college_distance_km} km</strong>
+                     </span>
+                     <span>
+-                      Station: <strong>{runnerUpGround.station?.distance_km ?? "—"} km away</strong>
++                      Station: <strong>{runnerUpGround.station ? `${runnerUpGround.station.distance_km} km away` : "none found"}</strong>
+                     </span>
+                     <span>
+                       Trust: <strong>{runnerUpGround.trust}</strong>
+@@ -1483,15 +1506,23 @@ export default function App() {
+             <span className="kpi-sub">{best.aqi_category}</span>
+           </div>
+           <div className="kpi-tile">
+-            <span className="kpi-label">Station PM2.5</span>
++            <span className="kpi-label">{winnerGround.station ? "Station PM2.5" : "PM2.5 (model)"}</span>
+             <span className="kpi-value">
+-              {winnerGround.station?.pm25 ?? "—"} <small style={{ fontSize: "0.75rem" }}>µg/m³</small>
++              {currentPm25(winnerGround).value} <small style={{ fontSize: "0.75rem" }}>µg/m³</small>
++            </span>
++            <span className="kpi-sub">
++              {winnerGround.station
++                ? `${winnerGround.station.distance_km} km from ground`
++                : "no station reporting nearby"}
+             </span>
+-            <span className="kpi-sub">{winnerGround.station?.distance_km ?? "—"} km from ground</span>
+           </div>
+           <div className="kpi-tile">
+             <span className="kpi-label">Station Freshness</span>
+-            <span className="kpi-value">{age(winnerGround.station?.reported_at || winnerGround.station?.last_reported)}</span>
++            <span className="kpi-value">
++              {winnerGround.station
++                ? age(winnerGround.station.reported_at || winnerGround.station.last_reported)
++                : "Model only"}
++            </span>
+             <span className="kpi-sub">{winnerGround.trust} trust reading</span>
+           </div>
+           <div className="kpi-tile">
+@@ -1900,7 +1931,7 @@ export default function App() {
+                   .filter((g) => g.trust === "Low")
+                   .map((g) => g.ground_name)
+                   .join(", ")}
+-                ) are relying on a distant or outdated monitoring station. Treat
++                ) are relying on a distant monitoring station (we widen the search until one reports) or an outdated one. Treat
+                 those AQI numbers as rough estimates—consider choosing a
+                 High-trust ground or shortening high-intensity drills if smog
+                 looks heavy.
+@@ -1918,7 +1949,7 @@ export default function App() {
+                     <div>
+                       <div className="bento-ground-title">{g.ground_name}</div>
+                       <div className="bento-ground-sub">
+-                        {g.college_distance_km} km away · Station {g.station?.distance_km ?? "—"} km
++                        {g.college_distance_km} km away · Station {stationDistanceText(g)}
+                       </div>
+                     </div>
+                     <Badge trust={g.trust} />
+@@ -1977,24 +2008,29 @@ export default function App() {
+                         )}
+                       </td>
+                       <td>
+-                        <span className="cell-primary">
+-                          {g.station?.pm25 ?? "—"}
+-                        </span>
+-                        {g.station?.pm25 != null && (
+-                          <span className="cell-sub">µg/m³</span>
++                        <span className="cell-primary">{currentPm25(g).value}</span>
++                        {currentPm25(g).note && (
++                          <span className="cell-sub">{currentPm25(g).note}</span>
+                         )}
+                       </td>
+                       <td>{g.college_distance_km} km</td>
++                      <td>{stationDistanceText(g)}</td>
+                       <td>
+-                        {g.station ? `${g.station.distance_km} km` : "—"}
+-                      </td>
+-                      <td>
+-                        <span className="cell-primary">
+-                          {age(g.station?.reported_at || g.station?.last_reported)}
+-                        </span>
+-                        <span className="cell-sub">
+-                          {time(g.station?.reported_at || g.station?.last_reported)}
+-                        </span>
++                        {g.station ? (
++                          <>
++                            <span className="cell-primary">
++                              {age(g.station.reported_at || g.station.last_reported)}
++                            </span>
++                            <span className="cell-sub">
++                              {time(g.station.reported_at || g.station.last_reported)}
++                            </span>
++                          </>
++                        ) : (
++                          <>
++                            <span className="cell-primary">No station reading</span>
++                            <span className="cell-sub">Using model estimate</span>
++                          </>
++                        )}
+                       </td>
+                       <td>
+                         <Badge trust={g.trust} />
+@@ -2119,4 +2155,4 @@ export default function App() {
+       )}
+     </main>
+   );
+-}
+\ No newline at end of file
++}
+\ No newline at end of file
+diff --git a/lambda_fetcher/README.md b/lambda_fetcher/README.md
+index ec08c18..2615bc1 100644
+--- a/lambda_fetcher/README.md
++++ b/lambda_fetcher/README.md
+@@ -4,7 +4,7 @@
+ 
+ ## Responsibilities
+ 1. Read registered grounds from `ClearAirGrounds` DynamoDB table.
+-2. For each ground, query OpenAQ v3 (`/v3/locations?coordinates=...&radius=20000`) using `OPENAQ_API_KEY` from environment variables.
++2. For each ground, query OpenAQ v3 (`/v3/locations?coordinates=...&radius=25000&parameters_id=2` (PM2.5 stations only, nearest first)) using `OPENAQ_API_KEY` from environment variables.
+ 3. Fetch latest PM2.5 / PM10 + `reported_at` timestamp, discard negative/invalid values, compute AQI via `shared.pm25_to_cpcb_aqi`, and write to `ClearAirStationReadings`.
+ 4. Query Open-Meteo weather & air-quality forecast APIs for each ground's coordinates and write hourly predictions to `ClearAirForecasts`.
+ 
+@@ -13,3 +13,6 @@
+ - `DYNAMODB_GROUNDS_TABLE` (`ClearAirGrounds`)
+ - `DYNAMODB_READINGS_TABLE` (`ClearAirStationReadings`)
+ - `DYNAMODB_FORECASTS_TABLE` (`ClearAirForecasts`)
++
++
++Note: this hourly job only covers grounds saved in `ClearAirGrounds`. Any other city is served on demand by `lambda_planner` (see its README).
+diff --git a/lambda_fetcher/clients.py b/lambda_fetcher/clients.py
+index 92992f2..a2dc306 100644
+--- a/lambda_fetcher/clients.py
++++ b/lambda_fetcher/clients.py
+@@ -6,7 +6,7 @@ import time
+ import urllib.error
+ import urllib.parse
+ import urllib.request
+-from typing import Any, Dict, List, Optional
++from typing import Any, Dict, List, Optional, Tuple
+ 
+ OPENAQ_BASE = "https://api.openaq.org/v3"
+ OPENMETEO_WEATHER_URL = "https://api.open-meteo.com/v1/forecast"
+@@ -15,27 +15,30 @@ OPENMETEO_AQ_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
+ DEFAULT_TIMEOUT_SEC = 8
+ MAX_RETRIES = 3
+ SUPPORTED_PARAMETERS = {"pm25", "pm10", "no2", "o3", "so2", "co"}
++PM25_PARAMETER_ID = 2  # OpenAQ parameter id for PM2.5
+ 
+ 
+ def fetch_json(
+     url: str,
+     headers: Optional[Dict[str, str]] = None,
+     timeout: int = DEFAULT_TIMEOUT_SEC,
++    retries: int = MAX_RETRIES,
+ ) -> Dict[str, Any]:
+     """GET JSON with timeout and exponential backoff on HTTP 429 / 5xx / network errors."""
++    retries = max(1, int(retries))
+     req_headers = {"Accept": "application/json", "User-Agent": "clear-air-window/1.0"}
+     if headers:
+         req_headers.update(headers)
+ 
+     last_exc: Optional[Exception] = None
+-    for attempt in range(MAX_RETRIES):
++    for attempt in range(retries):
+         req = urllib.request.Request(url, headers=req_headers, method="GET")
+         try:
+             with urllib.request.urlopen(req, timeout=timeout) as resp:
+                 return json.loads(resp.read().decode("utf-8"))
+         except urllib.error.HTTPError as exc:
+             last_exc = exc
+-            if exc.code not in (429, 500, 502, 503, 504) or attempt == MAX_RETRIES - 1:
++            if exc.code not in (429, 500, 502, 503, 504) or attempt == retries - 1:
+                 raise
+             retry_after = exc.headers.get("Retry-After") if exc.headers else None
+             if retry_after and retry_after.isdigit():
+@@ -45,7 +48,7 @@ def fetch_json(
+             time.sleep(delay)
+         except (urllib.error.URLError, TimeoutError) as exc:
+             last_exc = exc
+-            if attempt == MAX_RETRIES - 1:
++            if attempt == retries - 1:
+                 raise
+             time.sleep((2 ** attempt) + random.uniform(0.1, 0.5))
+ 
+@@ -57,24 +60,63 @@ def fetch_openaq_locations(
+     lon: float,
+     api_key: str,
+     radius_m: int = 25000,
++    timeout: int = DEFAULT_TIMEOUT_SEC,
++    retries: int = MAX_RETRIES,
++    parameters_id: Optional[int] = None,
+ ) -> List[Dict[str, Any]]:
+     """Fetch OpenAQ v3 locations within radius_m (<= 25000) of (lat, lon)."""
+-    params = urllib.parse.urlencode(
+-        {
+-            "coordinates": f"{lat:.4f},{lon:.4f}",
+-            "radius": min(int(radius_m), 25000),
+-            "limit": 100,
+-        }
+-    )
++    query: Dict[str, Any] = {
++        "coordinates": f"{lat:.4f},{lon:.4f}",
++        "radius": min(int(radius_m), 25000),
++        "limit": 100,
++    }
++    if parameters_id:
++        query["parameters_id"] = parameters_id
++    params = urllib.parse.urlencode(query)
+     url = f"{OPENAQ_BASE}/locations?{params}"
+-    payload = fetch_json(url, headers={"X-API-Key": api_key})
++    payload = fetch_json(url, headers={"X-API-Key": api_key}, timeout=timeout, retries=retries)
+     return payload.get("results", [])
+ 
+ 
+-def fetch_openaq_latest(location_id: int, api_key: str) -> List[Dict[str, Any]]:
++def fetch_openaq_locations_bbox(
++    bbox: Tuple[float, float, float, float],
++    api_key: str,
++    parameters_id: Optional[int] = PM25_PARAMETER_ID,
++    limit: int = 1000,
++    timeout: int = DEFAULT_TIMEOUT_SEC,
++    retries: int = MAX_RETRIES,
++) -> List[Dict[str, Any]]:
++    """Fetch OpenAQ v3 locations inside bbox=(min_lon, min_lat, max_lon, max_lat).
++
++    Unlike `radius` (hard limit 25 km), a bounding box can cover hundreds of km, which lets us
++    widen the search when no station is nearby. Filtering to PM2.5 on the server stops
++    stations that only measure other gases from crowding out useful ones.
++    """
++    base = {"bbox": ",".join(f"{v:.4f}" for v in bbox), "limit": int(limit)}
++    attempts = [dict(base, parameters_id=parameters_id)] if parameters_id else []
++    attempts.append(base)  # fallback without the parameter filter if the API rejects it
++    last_exc: Optional[Exception] = None
++    for params in attempts:
++        url = f"{OPENAQ_BASE}/locations?{urllib.parse.urlencode(params)}"
++        try:
++            payload = fetch_json(url, headers={"X-API-Key": api_key}, timeout=timeout, retries=retries)
++            return payload.get("results", [])
++        except urllib.error.HTTPError as exc:
++            last_exc = exc
++            if exc.code not in (400, 422):
++                raise
++    raise last_exc if last_exc else RuntimeError("OpenAQ bbox search failed")
++
++
++def fetch_openaq_latest(
++    location_id: int,
++    api_key: str,
++    timeout: int = DEFAULT_TIMEOUT_SEC,
++    retries: int = MAX_RETRIES,
++) -> List[Dict[str, Any]]:
+     """Fetch latest sensor readings for an OpenAQ location ID."""
+     url = f"{OPENAQ_BASE}/locations/{int(location_id)}/latest"
+-    payload = fetch_json(url, headers={"X-API-Key": api_key})
++    payload = fetch_json(url, headers={"X-API-Key": api_key}, timeout=timeout, retries=retries)
+     return payload.get("results", [])
+ 
+ 
+@@ -84,14 +126,17 @@ def _normalize_value_to_cpcb_units(
+     units: str,
+ ) -> Optional[float]:
+     """Normalize OpenAQ sensor units to CPCB units (mg/m3 for CO, ug/m3 for others)."""
+-    unit_clean = (units or "").strip().lower().replace("µ", "u")
++    # OpenAQ spells micro as U+00B5 (µ) but other feeds use U+03BC (μ); treat both as "u".
++    unit_clean = (
++        (units or "").strip().lower().replace("\u00b5", "u").replace("\u03bc", "u").replace("\u00b3", "3")
++    )
+     if param_name == "co":
+-        if unit_clean in ("mg/m3", "mg/m³"):
++        if unit_clean == "mg/m3":
+             return value
+-        if unit_clean in ("ug/m3", "ug/m³"):
++        if unit_clean == "ug/m3":
+             return value / 1000.0
+         return None
+-    if unit_clean in ("ug/m3", "ug/m³", ""):
++    if unit_clean in ("ug/m3", ""):
+         return value
+     return None
+ 
+diff --git a/lambda_fetcher/handler.py b/lambda_fetcher/handler.py
+index 280f7b2..a1806dd 100644
+--- a/lambda_fetcher/handler.py
++++ b/lambda_fetcher/handler.py
+@@ -4,13 +4,14 @@ import json
+ import os
+ import sys
+ import time
+-from concurrent.futures import ThreadPoolExecutor, as_completed
++from concurrent.futures import ThreadPoolExecutor, TimeoutError, as_completed
+ from datetime import datetime, timezone
+ from pathlib import Path
+ from typing import Any, Dict, List
+ 
+ try:
+     from lambda_fetcher.clients import (
++        PM25_PARAMETER_ID,
+         extract_station_pollutants,
+         fetch_openaq_latest,
+         fetch_openaq_locations,
+@@ -23,6 +24,7 @@ try:
+     )
+ except ImportError:
+     from clients import (
++        PM25_PARAMETER_ID,
+         extract_station_pollutants,
+         fetch_openaq_latest,
+         fetch_openaq_locations,
+@@ -34,7 +36,7 @@ except ImportError:
+         save_station_and_reading,
+     )
+ 
+-from shared import compute_cpcb_aqi, forecast_cell_id, geo_bucket, haversine_km
++from shared import compute_cpcb_aqi, forecast_cell_id, geo_bucket, haversine_km, select_station_candidates
+ 
+ CLUSTER_REUSE_KM = 10.0
+ MAX_CENTERS_PER_RUN = 12
+@@ -67,19 +69,22 @@ def _collect_station_readings(
+         return []
+ 
+     centers = _cluster_search_centers(grounds)[:MAX_CENTERS_PER_RUN]
++    now = datetime.now(timezone.utc)
++    # id -> candidate (nearest distance wins). PM2.5-capable stations only, nearest first, so the
++    # per-run cap never throws away the closest stations in favour of arbitrary far ones.
+     unique_locations: Dict[int, Dict[str, Any]] = {}
+     with ThreadPoolExecutor(max_workers=5) as pool:
+         futs = {
+-            pool.submit(fetch_openaq_locations, c["lat"], c["lon"], api_key, 25000): c
++            pool.submit(fetch_openaq_locations, c["lat"], c["lon"], api_key, 25000, parameters_id=PM25_PARAMETER_ID): c
+             for c in centers
+         }
+         for fut in as_completed(futs):
+             c = futs[fut]
+             try:
+-                for loc in fut.result():
+-                    loc_id = loc.get("id")
+-                    if loc_id is not None:
+-                        unique_locations[int(loc_id)] = loc
++                for cand in select_station_candidates(fut.result(), c["lat"], c["lon"], 25.0, now):
++                    known = unique_locations.get(cand["id"])
++                    if known is None or cand["distance_km"] < known["distance_km"]:
++                        unique_locations[cand["id"]] = cand
+             except Exception as exc:
+                 errors.append(f"OpenAQ locations failed for ({c['lat']}, {c['lon']}): {exc}")
+ 
+@@ -101,20 +106,26 @@ def _collect_station_readings(
+         }
+ 
+     records: List[Dict[str, Any]] = []
+-    targets = list(unique_locations.items())[:MAX_STATIONS_PER_RUN]
+-    with ThreadPoolExecutor(max_workers=6) as pool:
+-        futs = {pool.submit(_fetch_one, lid, meta): lid for lid, meta in targets}
+-        for fut in as_completed(futs):
+-            if time.monotonic() > deadline:
+-                errors.append("Stopped station fetch early to stay inside Lambda timeout.")
+-                break
+-            lid = futs[fut]
+-            try:
+-                rec = fut.result()
+-                if rec:
+-                    records.append(rec)
+-            except Exception as exc:
+-                errors.append(f"OpenAQ latest failed for station {lid}: {exc}")
++    ranked = sorted(unique_locations.values(), key=lambda cand: cand["distance_km"])
++    targets = [cand for cand in ranked if cand["fresh"] is not False][:MAX_STATIONS_PER_RUN]
++    # Not a `with` block: leaving a `with` waits for every future, which would defeat the deadline.
++    pool = ThreadPoolExecutor(max_workers=6)
++    try:
++        futs = {pool.submit(_fetch_one, cand["id"], cand["location"]): cand["id"] for cand in targets}
++        remaining = max(0.0, deadline - time.monotonic())
++        try:
++            for fut in as_completed(futs, timeout=remaining):
++                lid = futs[fut]
++                try:
++                    rec = fut.result()
++                    if rec:
++                        records.append(rec)
++                except Exception as exc:
++                    errors.append(f"OpenAQ latest failed for station {lid}: {exc}")
++        except TimeoutError:
++            errors.append("Stopped station fetch early to stay inside Lambda timeout.")
++    finally:
++        pool.shutdown(wait=False, cancel_futures=True)
+ 
+     return records
+ 
+diff --git a/lambda_planner/README.md b/lambda_planner/README.md
+index de65944..d89226d 100644
+--- a/lambda_planner/README.md
++++ b/lambda_planner/README.md
+@@ -14,6 +14,17 @@ Deploy `handler.lambda_handler` with the repository's shared helpers and `lambda
+ | `DYNAMODB_FORECASTS_TABLE` | `ClearAirForecasts` |
+ | `DYNAMODB_RATE_LIMITS_TABLE` | `ClearAirRateLimits` |
+ 
++## Station lookup (why a ground can show "Model Only")
++
++For every ground the planner looks for the nearest PM2.5 station that reported in the last 12 hours:
++
++1. **Cache** - DynamoDB stations within 20 km. A reading younger than 3 hours is used as-is.
++2. **Live OpenAQ search** - otherwise it asks OpenAQ and **widens the search 25 -> 50 -> 100 -> 250 -> 500 km** (bounding-box query, PM2.5 stations only, nearest first) until a station reports. Results are cached per 0.25 degree cell for 30 minutes (10 minutes when nothing was found, 2 minutes after an API error) so the 5-minute auto-refresh and several grounds of one college do not exhaust OpenAQ's rate limit.
++3. A station beyond 25 km is shown as a **distant reference** (`trust: Low`, `station.distant: true`). Its trust weight is tiny, so it barely changes the forecast; it is there so users can see regional air quality.
++4. Only when nothing reports within 500 km does a ground fall back to `Model Only`. The response then carries `station_lookup.status` (`no_api_key`, `auth`, `rate_limited`, `api_error`, `timeout`, `none_found`, `stale_only`) and a plain-language `trust_reason`, plus `model_estimate` (Open-Meteo PM2.5/AQI for now) so the UI never shows an unexplained dash.
++
++**Deployment checklist:** set `OPENAQ_API_KEY` on **this** Lambda (not only on the fetcher), Lambda timeout **30 s** (default is 3 s) and memory 512 MB, and `ALLOWED_ORIGINS` to the exact Amplify URL. Do not also configure CORS on the Function URL (duplicate headers make browsers reject the response).
++
+ The Function URL accepts `POST` and CORS preflight `OPTIONS`. It uses `sourceIp` from the Function URL request context for a 30-request/minute fixed-window limit. Configure Function URL CORS to the Amplify origin in deployment; the handler currently returns wildcard CORS headers for the public demo.
+ 
+ Request/response fields, IST semantics, and ranking formulas are defined in [the shared data contract](../docs/data_format.md). Missing forecast slots trigger an Open-Meteo fallback through the fetcher's HTTP client; absent slots are reported, not synthesized. Missing/stale stations fall back to the model-only trust path.
+diff --git a/lambda_planner/handler.py b/lambda_planner/handler.py
+index e3959e5..e8239fc 100644
+--- a/lambda_planner/handler.py
++++ b/lambda_planner/handler.py
+@@ -6,16 +6,20 @@ import logging
+ import math
+ import os
+ import re
++import threading
+ import time
++import urllib.error
+ from concurrent.futures import ThreadPoolExecutor, as_completed
+ from datetime import date, datetime, time as day_time, timedelta, timezone
+ from decimal import Decimal
+ from zoneinfo import ZoneInfo
+ 
+ from shared import (
++    MAX_AGE_HOURS, MAX_DISTANCE_KM, NEAR_RADIUS_KM, bbox_for_radius,
+     compute_blended_bias_ratio, compute_cpcb_aqi, correct_pm25_for_hour,
+     evaluate_trust, forecast_cell_id, geo_bucket, haversine_km, neighbor_geo_buckets,
+-    pm25_to_cpcb_aqi, raw_practice_score, score_practice_window, sports_advisory,
++    pm25_to_cpcb_aqi, raw_practice_score, score_practice_window, select_station_candidates,
++    sports_advisory,
+ )
+ 
+ logger = logging.getLogger()
+@@ -33,6 +37,27 @@ INDIA_LAT_RANGE = (6.0, 37.5)
+ INDIA_LON_RANGE = (68.0, 98.0)
+ _FORECAST_CACHE = {}  # cell_id -> (fetched_epoch, rows); lives only inside a warm Lambda container
+ 
++# --- Station lookup -------------------------------------------------------------------
++# 1) DynamoDB geo-buckets (0.25 deg grid, 3x3 cells) reliably cover this radius.
++DB_RADIUS_KM = 20.0
++# 2) If nothing fresh is cached nearby, ask OpenAQ live, widening the search until a station
++#    reports. 500 km is shared.trust.MAX_DISTANCE_KM (the furthest we will ever look).
++SEARCH_RADII_KM = (25, 50, 100, 250, 500)
++MAX_CANDIDATES_PER_TIER = 8      # stations whose latest reading we fetch per radius step
++MAX_STALE_FALLBACK = 3           # if only stale stations exist, still show the nearest few
++STATION_LOOKUP_BUDGET_SEC = 20.0 # whole-request time budget for live OpenAQ calls
++OPENAQ_TIMEOUT_SEC = 6
++OPENAQ_RETRIES = 2
++FRESH_ENOUGH_MINUTES = 180       # a cached reading older than this triggers a live refresh
++DISCOVERY_CACHE_SECONDS = 1800   # successful lookups are reused by warm containers
++DISCOVERY_EMPTY_CACHE_SECONDS = 600
++DISCOVERY_ERROR_CACHE_SECONDS = 120
++DISCOVERY_CACHE_MAX_ENTRIES = 200
++_DISCOVERY_CACHE = {}            # geo_bucket -> (expires_epoch, result)
++_DISCOVERY_LOCKS = {}
++_DISCOVERY_LOCKS_GUARD = threading.Lock()
++_THREAD_LOCAL = threading.local()
++
+ 
+ def _json_default(value):
+     if isinstance(value, Decimal):
+@@ -61,7 +86,7 @@ ALLOWED_ORIGINS = {
+ 
+ 
+ def _response(status, payload, origin=None):
+-    allow_origin = origin if origin in ALLOWED_ORIGINS else next(iter(ALLOWED_ORIGINS), "*")
++    allow_origin = origin if origin in ALLOWED_ORIGINS else (sorted(ALLOWED_ORIGINS) or ["*"])[0]
+     return {"statusCode": status, "headers": {
+         "Content-Type": "application/json",
+         "Access-Control-Allow-Origin": allow_origin,
+@@ -73,13 +98,19 @@ def _response(status, payload, origin=None):
+ 
+ def _table(env_name, default):
+     import boto3
+-    return boto3.resource("dynamodb", region_name=os.environ.get("AWS_REGION", "ap-south-1")).Table(
+-        os.environ.get(env_name, default)
+-    )
++    # boto3 resources are not thread-safe, but are slow to build: keep one per thread.
++    resource = getattr(_THREAD_LOCAL, "ddb", None)
++    if resource is None:
++        resource = _THREAD_LOCAL.ddb = boto3.resource(
++            "dynamodb", region_name=os.environ.get("AWS_REGION", "ap-south-1"))
++    return resource.Table(os.environ.get(env_name, default))
+ 
+ 
+ def _number(value, name, low=None, high=None):
+-    result = float(value)
++    try:
++        result = float(value)
++    except (TypeError, ValueError):
++        raise ValueError(f"{name} must be a number.")
+     if not math.isfinite(result) or (low is not None and result < low) or (high is not None and result > high):
+         raise ValueError(f"{name} is out of range.")
+     return result
+@@ -106,9 +137,11 @@ def _clean_text(value, name, max_len):
+ 
+ 
+ def _india_point(lat, lon, label):
+-    lat = _number(lat, f"{label} lat", *INDIA_LAT_RANGE)
+-    lon = _number(lon, f"{label} lon", *INDIA_LON_RANGE)
+-    return lat, lon
++    try:
++        return (_number(lat, f"{label} lat", *INDIA_LAT_RANGE),
++                _number(lon, f"{label} lon", *INDIA_LON_RANGE))
++    except ValueError:
++        raise ValueError(f"The {label} location must be a valid point inside India.")
+ 
+ 
+ def _parse_request(event):
+@@ -129,7 +162,8 @@ def _parse_request(event):
+     if data.get("timezone", "Asia/Kolkata") != "Asia/Kolkata":
+         raise ValueError("timezone must be Asia/Kolkata.")
+     today_ist = datetime.now(IST).date()
+-    practice_date = date.fromisoformat(data.get("practice_date") or today_ist.isoformat())
++    data["practice_date_defaulted"] = not data.get("practice_date")
++    practice_date = date.fromisoformat(str(data.get("practice_date") or today_ist.isoformat()))
+     # M7: Limit practice_date to [today, today + 3 days] to prevent year-9999 / bad range errors
+     if practice_date < today_ist or practice_date > today_ist + timedelta(days=3):
+         raise ValueError("practice_date must be between today and 3 days ahead.")
+@@ -187,7 +221,12 @@ def _bump_counter(key_text, limit):
+ def _rate_limit(event):
+     ip = event.get("requestContext", {}).get("http", {}).get("sourceIp") or "unknown"
+     # Per-IP limit, plus one global cap so many IPs together cannot flood OpenAQ / Open-Meteo / the database.
+-    return _bump_counter(f"ip:{ip}", MAX_REQUESTS_PER_MINUTE) and _bump_counter("global", MAX_GLOBAL_REQUESTS_PER_MINUTE)
++    try:
++        return _bump_counter(f"ip:{ip}", MAX_REQUESTS_PER_MINUTE) and _bump_counter("global", MAX_GLOBAL_REQUESTS_PER_MINUTE)
++    except Exception:
++        # The limiter's own table being down/throttled must not take the whole app down.
++        logger.exception("Rate-limit check unavailable; allowing the request")
++        return True
+ 
+ 
+ def _resolve_grounds(data):
+@@ -235,114 +274,263 @@ def _parse_utc(value):
+     return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+ 
+ 
+-def _fetch_and_cache_stations(ground, now):
+-    api_key = os.environ.get("OPENAQ_API_KEY", "").strip()
+-    if not api_key:
+-        return False
+-    try:
+-        from lambda_fetcher.clients import (
+-            extract_station_pollutants, fetch_openaq_latest, fetch_openaq_locations,
+-        )
+-    except ImportError:
+-        from clients import (
+-            extract_station_pollutants, fetch_openaq_latest, fetch_openaq_locations,
+-        )
+-    fetched_at = now.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+-    stations_table = _table("DYNAMODB_STATIONS_TABLE", "ClearAirStations")
+-    readings_table = _table("DYNAMODB_READINGS_TABLE", "ClearAirStationReadings")
+-    locs = fetch_openaq_locations(ground["lat"], ground["lon"], api_key, radius_m=25000)
+-    # Sort closest first and cap to 8 stations fetched in parallel so dense cities (e.g. Delhi) finish in ~1-2s
+-    def _loc_dist(loc):
+-        c = loc.get("coordinates") or {}
+-        if c.get("latitude") is None or c.get("longitude") is None:
+-            return 9999.0
+-        return haversine_km(ground["lat"], ground["lon"], float(c["latitude"]), float(c["longitude"]))
+-
+-    locs = [l for l in locs if l.get("id") is not None]
+-    locs.sort(key=_loc_dist)
+-    locs = locs[:8]
+-
+-    def _fetch_one(loc):
+-        loc_id = int(loc["id"])
+-        latest_rows = fetch_openaq_latest(loc_id, api_key)
+-        parsed = extract_station_pollutants(loc, latest_rows)
+-        if not parsed:
+-            return None
+-        aqi_info = compute_cpcb_aqi(parsed["pollutants"])
+-        bucket = geo_bucket(parsed["lat"], parsed["lon"])
+-        return parsed, aqi_info, bucket
++def _iso_z(moment):
++    return moment.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+ 
+-    saved_any = False
+-    with ThreadPoolExecutor(max_workers=6) as pool:
+-        futs = {pool.submit(_fetch_one, loc): loc.get("id") for loc in locs}
+-        for fut in as_completed(futs):
+-            loc_id = futs[fut]
+-            try:
+-                res = fut.result()
+-                if not res:
+-                    continue
+-                parsed, aqi_info, bucket = res
+-                stations_table.put_item(Item=_ddb_safe({
+-                    "geo_bucket": bucket, "station_id": parsed["station_id"],
+-                    "station_name": parsed["station_name"], "lat": parsed["lat"],
+-                    "lon": parsed["lon"], "last_reported_at": parsed["reported_at"],
+-                }))
+-                reading_item = {
+-                    "station_id": parsed["station_id"], "reported_at": parsed["reported_at"],
+-                    "station_name": parsed["station_name"], "lat": parsed["lat"],
+-                    "lon": parsed["lon"], "aqi": aqi_info["aqi"],
+-                    "aqi_category": aqi_info["category"],
+-                    "dominant_pollutant": aqi_info["dominant_pollutant"],
+-                    "meets_cpcb_3_pollutant_rule": aqi_info["meets_cpcb_3_pollutant_rule"],
+-                    "aqi_basis": aqi_info["aqi_basis"], "fetched_at": fetched_at,
+-                    **parsed["pollutants"],
+-                }
+-                readings_table.put_item(Item=_ddb_safe(reading_item))
+-                saved_any = True
+-            except Exception:
+-                logger.warning("On-demand OpenAQ fetch failed for station %s", loc_id)
+-    return saved_any
+-
+-
+-def _collect_observations(ground, now, allow_on_demand=True):
+-    observations, station_views, stale_candidates = [], [], []
++
++def _db_records(ground):
++    """Cached station + latest reading rows from DynamoDB, limited to DB_RADIUS_KM."""
++    records = []
+     for meta in _query_stations(ground["lat"], ground["lon"]):
+-        distance = haversine_km(ground["lat"], ground["lon"], float(meta["lat"]), float(meta["lon"]))
+-        if distance > 20:
++        try:
++            distance = haversine_km(ground["lat"], ground["lon"], float(meta["lat"]), float(meta["lon"]))
++        except (KeyError, TypeError, ValueError):
++            continue
++        if distance > DB_RADIUS_KM:
+             continue
+         reading = _latest_reading(meta["station_id"])
+         if not reading or reading.get("pm25") is None:
+             continue
++        records.append({**reading, **meta})
++    return records
++
++
++def _build_views(ground, now, records):
++    """Turn raw station rows into (observations, active views, stale views) for ONE ground.
++
++    Every station up to MAX_DISTANCE_KM that reported within MAX_AGE_HOURS is an ACTIVE view,
++    however far away: far ones carry a tiny trust weight (so they barely touch the forecast)
++    but are still shown to the user. Only genuinely old readings are 'stale'.
++    """
++    observations, views, stale = [], [], []
++    for rec in records:
+         try:
+-            reported_dt = _parse_utc(reading["reported_at"])
+-            delta_minutes = (now - reported_dt).total_seconds() / 60
++            distance = haversine_km(ground["lat"], ground["lon"], float(rec["lat"]), float(rec["lon"]))
++            if distance > MAX_DISTANCE_KM or rec.get("pm25") is None:
++                continue
++            pm25 = float(rec["pm25"])
++            if not math.isfinite(pm25) or pm25 < 0:
++                continue
++            delta_minutes = (now - _parse_utc(rec["reported_at"])).total_seconds() / 60
+             # H4: Reject future timestamps (>15 min clock skew) so bad clocks never look "0 min ago"
+             if delta_minutes < -15:
+-                logger.warning("Ignoring future-dated reading for %s: %s", meta.get("station_id"), reading["reported_at"])
++                logger.warning("Ignoring future-dated reading for %s: %s", rec.get("station_id"), rec["reported_at"])
+                 continue
+             age = max(0.0, delta_minutes)
+             trust_result = evaluate_trust(distance, age)
+-            view = {**reading, **meta, "distance_km": distance,
+-                    "age_minutes": round(age), "trust": trust_result["trust"],
+-                    "trust_weight": trust_result["weight"], "trust_reason": trust_result["reason"]}
+-            if trust_result["weight"] <= 0:
+-                stale_candidates.append(view)
++            view = {**rec, "distance_km": distance, "age_minutes": round(age),
++                    "trust": trust_result["trust"], "trust_weight": trust_result["weight"],
++                    "trust_reason": trust_result["reason"], "distant": distance > NEAR_RADIUS_KM}
++            if age / 60.0 > MAX_AGE_HOURS:
++                stale.append(view)
+                 continue
+-            obs = {"pm25": float(reading["pm25"]), "weight": trust_result["weight"]}
+-            observations.append(obs)
+-            station_views.append(view)
+-        except (ValueError, TypeError, KeyError):
+-            logger.warning("Ignoring invalid station reading for %s", meta.get("station_id"))
+-    if not station_views and allow_on_demand:
++            observations.append({"pm25": pm25, "weight": trust_result["weight"]})
++            views.append(view)
++        except (ValueError, TypeError, KeyError, AttributeError):
++            logger.warning("Ignoring invalid station reading for %s", rec.get("station_id"))
++    # H3: highest trust weight first, then closest
++    views.sort(key=lambda s: (-s["trust_weight"], s["distance_km"]))
++    stale.sort(key=lambda s: s["distance_km"])
++    return observations, views, stale
++
++
++def _describe_openaq_error(exc):
++    """Map an OpenAQ failure to (status, human message). Never leaks the API key."""
++    if isinstance(exc, urllib.error.HTTPError):
++        if exc.code in (401, 403):
++            return "auth", f"The air-quality data service rejected the server's API key (HTTP {exc.code})."
++        if exc.code == 429:
++            return "rate_limited", "The air-quality data service is rate-limiting requests right now."
++        return "api_error", f"The air-quality data service returned an error (HTTP {exc.code})."
++    return "api_error", f"The air-quality data service could not be reached ({exc.__class__.__name__})."
++
++
++def _persist_record(parsed, aqi_info, fetched_at):
++    """Best-effort cache of a live reading so later requests and cold starts can reuse it."""
++    try:
++        stations_table = _table("DYNAMODB_STATIONS_TABLE", "ClearAirStations")
++        readings_table = _table("DYNAMODB_READINGS_TABLE", "ClearAirStationReadings")
++        stations_table.put_item(Item=_ddb_safe({
++            "geo_bucket": geo_bucket(parsed["lat"], parsed["lon"]), "station_id": parsed["station_id"],
++            "station_name": parsed["station_name"], "lat": parsed["lat"],
++            "lon": parsed["lon"], "last_reported_at": parsed["reported_at"],
++        }))
++        readings_table.put_item(Item=_ddb_safe(_reading_item(parsed, aqi_info, fetched_at)))
++    except Exception:
++        logger.warning("Could not cache live reading for station %s", parsed.get("station_id"))
++
++
++def _reading_item(parsed, aqi_info, fetched_at):
++    return {
++        "station_id": parsed["station_id"], "reported_at": parsed["reported_at"],
++        "station_name": parsed["station_name"], "lat": parsed["lat"],
++        "lon": parsed["lon"], "aqi": aqi_info["aqi"],
++        "aqi_category": aqi_info["category"],
++        "dominant_pollutant": aqi_info["dominant_pollutant"],
++        "meets_cpcb_3_pollutant_rule": aqi_info["meets_cpcb_3_pollutant_rule"],
++        "aqi_basis": aqi_info["aqi_basis"], "fetched_at": fetched_at,
++        **parsed["pollutants"],
++    }
++
++
++def _fetch_candidates(candidates, api_key, fetched_at, deadline, clients):
++    """Fetch the latest reading for each candidate in parallel. Returns flat station records."""
++    if not candidates:
++        return []
++
++    def _one(candidate):
++        if time.monotonic() > deadline:
++            return None
++        rows = clients.fetch_openaq_latest(candidate["id"], api_key,
++                                           timeout=OPENAQ_TIMEOUT_SEC, retries=OPENAQ_RETRIES)
++        parsed = clients.extract_station_pollutants(candidate["location"], rows)
++        if not parsed or parsed["pollutants"].get("pm25") is None:
++            return None  # PM2.5 is what the forecast correction needs
++        aqi_info = compute_cpcb_aqi(parsed["pollutants"])
++        _persist_record(parsed, aqi_info, fetched_at)
++        return {**_reading_item(parsed, aqi_info, fetched_at), "last_reported_at": parsed["reported_at"]}
++
++    records, failures = [], []
++    with ThreadPoolExecutor(max_workers=6) as pool:
++        futures = {pool.submit(_one, c): c["id"] for c in candidates}
++        for future in as_completed(futures):
++            try:
++                record = future.result()
++                if record:
++                    records.append(record)
++            except Exception as exc:
++                failures.append(exc)
++                logger.warning("Live OpenAQ fetch failed for station %s: %s", futures[future], exc)
++    if not records and failures and len(failures) == len(candidates):
++        raise failures[0]  # every call failed: surface it as an API problem, not 'no stations'
++    return records
++
++
++def _is_fresh(record, now):
++    try:
++        return (now - _parse_utc(record["reported_at"])).total_seconds() <= MAX_AGE_HOURS * 3600
++    except (KeyError, TypeError, ValueError, AttributeError):
++        return False
++
++
++def _discover_uncached(ground, now, deadline):
++    api_key = os.environ.get("OPENAQ_API_KEY", "").strip()
++    if not api_key:
++        logger.error("OPENAQ_API_KEY is not set on the planner Lambda: live station lookup is disabled.")
++        return {"status": "no_api_key", "records": [], "searched_km": 0}
++    try:
++        from lambda_fetcher import clients
++    except ImportError:
++        import clients
++    fetched_at = _iso_z(now)
++    checked, records, stale_pool = set(), [], []
++    searched_km, error = 0, None
++    for radius in SEARCH_RADII_KM:
++        if time.monotonic() > deadline:
++            error = ("timeout", "Station lookup ran out of time before a station could be found.")
++            break
+         try:
+-            if _fetch_and_cache_stations(ground, now):
+-                return _collect_observations(ground, now, allow_on_demand=False)
++            locations = clients.fetch_openaq_locations_bbox(
++                bbox_for_radius(ground["lat"], ground["lon"], radius), api_key,
++                timeout=OPENAQ_TIMEOUT_SEC, retries=OPENAQ_RETRIES)
++            candidates = [c for c in select_station_candidates(locations, ground["lat"], ground["lon"], radius, now)
++                          if c["id"] not in checked]
++            usable = [c for c in candidates if c["fresh"] is not False][:MAX_CANDIDATES_PER_TIER]
++            stale_pool.extend(c for c in candidates if c["fresh"] is False)
++            checked.update(c["id"] for c in usable)
++            found = _fetch_candidates(usable, api_key, fetched_at, deadline, clients)
++        except Exception as exc:
++            error = _describe_openaq_error(exc)
++            logger.warning("OpenAQ lookup failed at %s km for %s: %s", radius, ground["ground_id"], exc)
++            break
++        searched_km = radius
++        records.extend(found)
++        if any(_is_fresh(r, now) for r in found):
++            break
++    if any(_is_fresh(r, now) for r in records):
++        return {"status": "ok", "records": records, "searched_km": searched_km}
++    if error is None and stale_pool:
++        # Nobody reported recently anywhere in range: show the nearest few anyway, clearly marked stale.
++        stale_pool.sort(key=lambda c: c["distance_km"])
++        try:
++            records.extend(_fetch_candidates(stale_pool[:MAX_STALE_FALLBACK], api_key, fetched_at, deadline, clients))
++        except Exception as exc:
++            logger.warning("Stale-station fallback failed: %s", exc)
++    if records:
++        return {"status": "stale_only", "records": records, "searched_km": searched_km}
++    if error:
++        return {"status": error[0], "records": [], "searched_km": searched_km, "message": error[1]}
++    return {"status": "none_found", "records": [], "searched_km": searched_km}
++
++
++def _discover_stations(ground, now, deadline):
++    """Live OpenAQ lookup with a widening radius, cached per 0.25 deg cell so nearby grounds and
++    repeated requests (the app auto-refreshes every 5 minutes) do not hammer OpenAQ's rate limit."""
++    key = geo_bucket(ground["lat"], ground["lon"])
++    with _DISCOVERY_LOCKS_GUARD:
++        lock = _DISCOVERY_LOCKS.setdefault(key, threading.Lock())
++    with lock:  # grounds of one college share a cell: only the first one calls OpenAQ
++        cached = _DISCOVERY_CACHE.get(key)
++        if cached and time.time() < cached[0]:
++            return cached[1]
++        result = _discover_uncached(ground, now, deadline)
++        ttl = {"ok": DISCOVERY_CACHE_SECONDS, "stale_only": DISCOVERY_EMPTY_CACHE_SECONDS,
++               "none_found": DISCOVERY_EMPTY_CACHE_SECONDS, "no_api_key": 0, "timeout": 0
++               }.get(result["status"], DISCOVERY_ERROR_CACHE_SECONDS)
++        if ttl > 0:
++            if len(_DISCOVERY_CACHE) >= DISCOVERY_CACHE_MAX_ENTRIES:
++                _DISCOVERY_CACHE.pop(min(_DISCOVERY_CACHE, key=lambda k: _DISCOVERY_CACHE[k][0]), None)
++            _DISCOVERY_CACHE[key] = (time.time() + ttl, result)
++        return result
++
++
++def _newer_record(a, b):
++    try:
++        return _parse_utc(a["reported_at"]) >= _parse_utc(b["reported_at"])
++    except (KeyError, TypeError, ValueError, AttributeError):
++        return True
++
++
++def _collect_observations(ground, now, deadline):
++    """Find the best station evidence for one ground. Returns (observations, views, stale, lookup)."""
++    try:
++        records = _db_records(ground)
++    except Exception:
++        logger.exception("Station cache read failed for %s", ground["ground_id"])
++        records = []
++    observations, views, stale = _build_views(ground, now, records)
++    lookup = {"status": "ok" if views else "none_found", "searched_km": DB_RADIUS_KM}
++    if not views or views[0]["age_minutes"] > FRESH_ENOUGH_MINUTES:
++        # Nothing recent in the cache: ask OpenAQ live, widening the radius until someone reports.
++        try:
++            found = _discover_stations(ground, now, deadline)
+         except Exception:
+-            logger.exception("On-demand OpenAQ lookup failed for %s", ground["ground_id"])
+-    # H3: Sort active stations by highest trust weight first, then closest distance
+-    station_views.sort(key=lambda s: (-s["trust_weight"], s["distance_km"]))
+-    stale_candidates.sort(key=lambda s: s["distance_km"])
+-    return observations, station_views, stale_candidates
++            logger.exception("Live station lookup failed for %s", ground["ground_id"])
++            found = {"status": "api_error", "records": [], "searched_km": 0,
++                     "message": "Live station lookup failed unexpectedly."}
++        merged = {str(r.get("station_id")): r for r in records}
++        for rec in found["records"]:
++            sid = str(rec.get("station_id"))
++            if sid not in merged or _newer_record(rec, merged[sid]):
++                merged[sid] = rec
++        observations, views, stale = _build_views(ground, now, list(merged.values()))
++        lookup = {k: v for k, v in found.items() if k != "records"}
++        if views:
++            lookup["status"] = "ok"
++        elif stale and lookup["status"] not in ("stale_only",):
++            lookup["status"] = "stale_only"
++    return observations, views, stale, lookup
++
++
++def _lookup_message(lookup):
++    """Plain-language reason shown when no station reading is available."""
++    status = lookup.get("status")
++    if status == "no_api_key":
++        return ("Live station lookup is not configured on the server (OPENAQ_API_KEY missing), "
++                "so only the weather-air model estimate is shown.")
++    if status in ("auth", "rate_limited", "api_error", "timeout"):
++        return f"{lookup.get('message') or 'Station data is temporarily unavailable.'} Showing the model estimate instead; try again shortly."
++    return evaluate_trust(None, None, lookup.get("searched_km"))["reason"]
+ 
+ 
+ def _get_forecasts(ground, start_utc, end_utc):
+@@ -395,20 +583,56 @@ def _fetch_missing(ground, missing):
+     return result
+ 
+ 
+-def _plan_ground(ground, data, slots, now):
+-    observations, stations, stale_stations = _collect_observations(ground, now)
++def _build_slots(practice_date, start_hour, end_hour, now):
++    """Hourly UTC slots of the IST window, minus hours that are over or have < 30 min left."""
++    start_local = datetime.combine(practice_date, day_time(start_hour), IST)
++    if end_hour == 24:
++        end_local = datetime.combine(practice_date + timedelta(days=1), day_time(0), IST)
++    else:
++        end_local = datetime.combine(practice_date, day_time(end_hour), IST)
++    slots, slot, end_utc = [], start_local.astimezone(UTC), end_local.astimezone(UTC)
++    while slot < end_utc:
++        slots.append(slot)
++        slot += timedelta(hours=1)
++    # H1: Exclude practice slots that have already ended or have < 30 min remaining
++    return [s for s in slots if (s + timedelta(minutes=30)) >= now]
++
++
++def _plan_ground_safe(ground, data, slots, now, deadline):
++    """One broken ground must not turn the whole response into an error."""
++    try:
++        return _plan_ground(ground, data, slots, now, deadline)
++    except Exception:
++        logger.exception("Planning failed for ground %s", ground.get("ground_id"))
++        return {"ground_id": ground["ground_id"], "ground_name": ground.get("ground_name", ground["ground_id"]),
++                "lat": float(ground["lat"]), "lon": float(ground["lon"]),
++                "college_distance_km": ground["college_distance_km"], "forecast_status": "unavailable",
++                "skipped_hours": [s.isoformat().replace("+00:00", "Z") for s in slots],
++                "station": None, "stations": [], "trust": "Model Only", "trust_weight": 0.0,
++                "trust_reason": "This ground could not be evaluated right now. Please try again shortly.",
++                "station_lookup": {"status": "error", "searched_km": None, "message": None},
++                "model_estimate": None, "sports_advisory": None, "hourly_forecast": []}
++
++
++def _plan_ground(ground, data, slots, now, deadline):
++    observations, stations, stale_stations, lookup = _collect_observations(ground, now, deadline)
+     total_weight = sum(item["weight"] for item in observations)
+     trust_weight = min(1.0, total_weight)
+     if stations:
+         # H3: primary is highest-trust active station (stations already sorted by -trust_weight, distance_km)
+         primary = stations[0]
+         tier = primary["trust"]
+-        closest = min(stations, key=lambda s: s["distance_km"])
+-        reason = (
+-            f"{len(stations)} active station(s) within 20 km; "
+-            f"primary is {primary['station_name']} ({primary['distance_km']:.1f} km, "
+-            f"{primary['age_minutes']} min ago; closest {closest['distance_km']:.1f} km)."
+-        )
++        near = [s for s in stations if s["distance_km"] <= NEAR_RADIUS_KM]
++        if near:
++            closest = min(near, key=lambda s: s["distance_km"])
++            reason = (
++                f"{len(near)} active station(s) within {NEAR_RADIUS_KM:g} km; "
++                f"primary is {primary['station_name']} ({primary['distance_km']:.1f} km, "
++                f"{primary['age_minutes']} min ago; closest {closest['distance_km']:.1f} km)."
++            )
++        else:
++            # Nothing close by: we widened the search so the user still sees a real reading.
++            reason = f"No station within {NEAR_RADIUS_KM:g} km. {primary['station_name']}: {primary['trust_reason']}"
+         station = {**primary, "pm25": float(primary["pm25"])}
+     elif stale_stations:
+         # H4: Surface stale nearby station honestly (weight=0, never used to bias forecast)
+@@ -417,12 +641,11 @@ def _plan_ground(ground, data, slots, now):
+         hours_old = round(nearest_stale["age_minutes"] / 60, 1)
+         reason = (
+             f"Nearest station ({nearest_stale['station_name']}, {nearest_stale['distance_km']:.1f} km) "
+-            f"last reported {hours_old} hours ago (stale >12h); using uncalibrated model."
++            f"last reported {hours_old} hours ago (stale >{MAX_AGE_HOURS:g}h); using uncalibrated model."
+         )
+         station = {**nearest_stale, "pm25": float(nearest_stale["pm25"]), "stale": True}
+     else:
+-        trust_result = evaluate_trust(None, None)
+-        tier, reason, station = trust_result["trust"], trust_result["reason"], None
++        tier, reason, station = "Model Only", _lookup_message(lookup), None
+     now_hour = now.replace(minute=0, second=0, microsecond=0)
+     start = min(now_hour, slots[0])
+     end = max(now_hour + timedelta(hours=1), slots[-1] + timedelta(hours=1))
+@@ -430,7 +653,7 @@ def _plan_ground(ground, data, slots, now):
+     forecasts = {slot: stored.get(slot.replace(minute=0, second=0, microsecond=0))
+                  for slot in slots if stored.get(slot.replace(minute=0, second=0, microsecond=0)) is not None}
+     missing = set(slots) - set(forecasts)
+-    need_now = observations and now_hour not in stored
++    need_now = now_hour not in stored
+     if missing or need_now:
+         fetch_targets = set(missing) | ({now_hour} if need_now else set())
+         try:
+@@ -475,11 +698,30 @@ def _plan_ground(ground, data, slots, now):
+         except (ValueError, TypeError, KeyError):
+             logger.warning("Skipping invalid forecast for %s at %s", ground["ground_id"], slot)
+     status = "complete" if not missing else ("partial" if hourly else "unavailable")
++    # So the user always sees *a* PM2.5 number, even with no station: the raw model value for now
++    # (or the first forecast hour), clearly labelled as a model estimate in the UI.
++    model_estimate = None
++    try:
++        if model_now is not None:
++            est_pm, est_hour = model_now, now_hour
++        elif hourly:
++            est_pm, est_hour = hourly[0]["model_pm25"], _parse_utc(hourly[0]["hour"])
++        else:
++            est_pm = est_hour = None
++        if est_pm is not None and math.isfinite(est_pm) and est_pm >= 0:
++            est_aqi, est_category = pm25_to_cpcb_aqi(est_pm)
++            model_estimate = {"pm25": round(est_pm, 2), "aqi": est_aqi, "aqi_category": est_category,
++                              "hour": est_hour.isoformat().replace("+00:00", "Z")}
++    except (ValueError, TypeError, KeyError):
++        model_estimate = None
+     return {"ground_id": ground["ground_id"], "ground_name": ground.get("ground_name", ground["ground_id"]),
+             "lat": float(ground["lat"]), "lon": float(ground["lon"]),
+             "college_distance_km": ground["college_distance_km"], "forecast_status": status,
+             "skipped_hours": [h.isoformat().replace("+00:00", "Z") for h in missing],
+             "station": station, "stations": stations, "trust": tier,
++            "station_lookup": {"status": lookup.get("status"), "searched_km": lookup.get("searched_km"),
++                               "message": (_lookup_message(lookup) if station is None else None)},
++            "model_estimate": model_estimate,
+             "trust_weight": round(trust_weight, 4), "trust_reason": reason,
+             "sports_advisory": hourly[0]["sports_advisory"] if hourly else None,
+             "hourly_forecast": hourly}
+@@ -500,27 +742,32 @@ def lambda_handler(event, context):
+         grounds = _resolve_grounds(data)
+         if not grounds:
+             raise ValueError("No grounds supplied or saved for this college.")
+-        start_local = datetime.combine(data["practice_date"], day_time(data["window_start_hour"]), IST)
+-        end_local = datetime.combine(data["practice_date"], day_time(data["window_end_hour"] % 24), IST)
+-        if data["window_end_hour"] == 24:
+-            end_local = datetime.combine(data["practice_date"] + timedelta(days=1), day_time(0), IST)
+-        slots, slot = [], start_local.astimezone(UTC)
+-        end_utc = end_local.astimezone(UTC)
+-        while slot < end_utc:
+-            slots.append(slot)
+-            slot += timedelta(hours=1)
+-        if not slots:
+-            raise ValueError("The requested practice window contains no hourly slots.")
+         now = datetime.now(UTC)
+-        # H1: Exclude practice slots that have already ended or have < 30 min remaining
+-        slots = [s for s in slots if (s + timedelta(minutes=30)) >= now]
++        warnings = []
++        slots = _build_slots(data["practice_date"], data["window_start_hour"], data["window_end_hour"], now)
++        if not slots and data["practice_date_defaulted"]:
++            # Today's window is over (e.g. it is 7 pm and the window was 2-6 pm): plan for tomorrow.
++            data["practice_date"] += timedelta(days=1)
++            slots = _build_slots(data["practice_date"], data["window_start_hour"], data["window_end_hour"], now)
++            if slots:
++                warnings.append("Today's practice window has already passed, so these results are for tomorrow.")
+         if not slots:
+             raise ValueError(
+                 "All requested practice hours for this date have already passed. "
+                 "Choose a later time window or tomorrow's date."
+             )
+-        results = [_plan_ground(g, data, slots, now) for g in grounds]
++        deadline = time.monotonic() + STATION_LOOKUP_BUDGET_SEC
++        with ThreadPoolExecutor(max_workers=max(1, min(MAX_GROUNDS, len(grounds)))) as pool:
++            results = list(pool.map(lambda g: _plan_ground_safe(g, data, slots, now, deadline), grounds))
+         eligible = [g for g in results if g["college_distance_km"] <= data["max_travel_km"]]
++        if results and not eligible:
++            nearest = min(g["college_distance_km"] for g in results)
++            warnings.append(
++                f"No ground is within your {data['max_travel_km']:g} km travel limit "
++                f"(the nearest is {nearest:g} km away). Increase 'Max Travel Distance' to get a ranking.")
++        elif len(eligible) < len(results):
++            warnings.append(f"{len(results) - len(eligible)} ground(s) are beyond your "
++                            f"{data['max_travel_km']:g} km travel limit and were left out of the ranking.")
+         rankings = []
+         for ground in eligible:
+             for hour in ground["hourly_forecast"]:
+@@ -549,7 +796,7 @@ def lambda_handler(event, context):
+                    "window_hours_ist": [slot.astimezone(IST).hour for slot in slots],
+                    "best_pick": best, "no_safe_window": no_safe_window,
+                    "max_safe_aqi": data["max_safe_aqi"], "least_bad_option": least_bad,
+-                   "rankings": rankings, "grounds": results,
++                   "rankings": rankings, "grounds": results, "warnings": warnings,
+                    "forecast_status": "complete" if all(g["forecast_status"] == "complete" for g in results) else
+                                      ("partial" if any(g["hourly_forecast"] for g in results) else "unavailable"),
+                    "mode": "DYNAMODB"}
+diff --git a/shared/__init__.py b/shared/__init__.py
+index 41a6c65..44d2765 100644
+--- a/shared/__init__.py
++++ b/shared/__init__.py
+@@ -8,7 +8,10 @@ from .forecast import (
+     score_practice_window,
+ )
+ from .geo import forecast_cell_id, geo_bucket, haversine_km, neighbor_geo_buckets
+-from .trust import evaluate_trust, station_trust_weight
++from .stations import bbox_for_radius, select_station_candidates
++from .trust import (
++    MAX_AGE_HOURS, MAX_DISTANCE_KM, NEAR_RADIUS_KM, evaluate_trust, station_trust_weight,
++)
+ 
+ __all__ = [
+     "compute_cpcb_aqi",
+@@ -25,4 +28,9 @@ __all__ = [
+     "neighbor_geo_buckets",
+     "evaluate_trust",
+     "station_trust_weight",
++    "bbox_for_radius",
++    "select_station_candidates",
++    "MAX_AGE_HOURS",
++    "MAX_DISTANCE_KM",
++    "NEAR_RADIUS_KM",
+ ]
+diff --git a/shared/stations.py b/shared/stations.py
+new file mode 100644
+index 0000000..fa4c587
+--- /dev/null
++++ b/shared/stations.py
+@@ -0,0 +1,76 @@
++"""Pure helpers for finding OpenAQ stations around a point (bounding box + candidate ranking)."""
++
++import math
++from datetime import datetime, timezone
++from typing import Any, Dict, List, Optional, Tuple
++
++from .geo import haversine_km
++
++KM_PER_DEG_LAT = 111.32
++MAX_CANDIDATE_AGE_HOURS = 12.0
++
++
++def bbox_for_radius(lat: float, lon: float, radius_km: float) -> Tuple[float, float, float, float]:
++    """Return (min_lon, min_lat, max_lon, max_lat) covering radius_km around a point."""
++    d_lat = radius_km / KM_PER_DEG_LAT
++    cos_lat = max(0.05, math.cos(math.radians(lat)))
++    d_lon = radius_km / (KM_PER_DEG_LAT * cos_lat)
++    return (
++        max(-180.0, lon - d_lon),
++        max(-90.0, lat - d_lat),
++        min(180.0, lon + d_lon),
++        min(90.0, lat + d_lat),
++    )
++
++
++def _parse_iso(value: Any) -> Optional[datetime]:
++    if isinstance(value, dict):
++        value = value.get("utc")
++    if not value or not isinstance(value, str):
++        return None
++    try:
++        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
++    except ValueError:
++        return None
++    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
++
++
++def has_pm25_sensor(location: Dict[str, Any]) -> bool:
++    for sensor in location.get("sensors") or []:
++        name = ((sensor.get("parameter") or {}).get("name") or "").lower()
++        if name == "pm25":
++            return True
++    return False
++
++
++def select_station_candidates(
++    locations: List[Dict[str, Any]],
++    lat: float,
++    lon: float,
++    radius_km: float,
++    now_utc: datetime,
++    max_age_hours: float = MAX_CANDIDATE_AGE_HOURS,
++) -> List[Dict[str, Any]]:
++    """Rank OpenAQ locations: PM2.5-capable, inside radius_km, nearest first.
++
++    Each item: {"id", "location", "distance_km", "fresh"} where fresh is True/False when
++    OpenAQ tells us when the station last reported (datetimeLast), else None (unknown).
++    """
++    out: List[Dict[str, Any]] = []
++    for loc in locations or []:
++        loc_id = loc.get("id")
++        coords = loc.get("coordinates") or {}
++        c_lat, c_lon = coords.get("latitude"), coords.get("longitude")
++        if loc_id is None or c_lat is None or c_lon is None or not has_pm25_sensor(loc):
++            continue
++        try:
++            distance = haversine_km(lat, lon, float(c_lat), float(c_lon))
++        except (ValueError, TypeError):
++            continue
++        if distance > radius_km:
++            continue
++        last = _parse_iso(loc.get("datetimeLast"))
++        fresh = None if last is None else (now_utc - last).total_seconds() <= max_age_hours * 3600
++        out.append({"id": int(loc_id), "location": loc, "distance_km": distance, "fresh": fresh})
++    out.sort(key=lambda c: c["distance_km"])
++    return out
+diff --git a/shared/trust.py b/shared/trust.py
+index 96f6150..4550fa6 100644
+--- a/shared/trust.py
++++ b/shared/trust.py
+@@ -7,10 +7,17 @@ DISTANCE_SCALE_KM = 6.0
+ AGE_SCALE_HOURS = 3.0
+ MAX_DISTANCE_KM = 500
+ MAX_AGE_HOURS = 12.0
++# Beyond this a station is only a "distant reference": shown to the user, but far too
++# remote to meaningfully correct the weather-model forecast.
++NEAR_RADIUS_KM = 25.0
+ 
+ 
+ def station_trust_weight(distance_km: float, age_minutes: float) -> float:
+-    """Compute continuous trust weight w in [0, 1] using exponential decay."""
++    """Compute continuous trust weight w in [0, 1] using exponential decay.
++
++    The weight is rounded to 6 decimals (not 4) so a real but distant station is
++    never rounded down to exactly 0 and mistaken for a stale one.
++    """
+     if distance_km < 0 or age_minutes < 0:
+         raise ValueError("Distance and age must be non-negative.")
+     age_hours = age_minutes / 60.0
+@@ -18,24 +25,31 @@ def station_trust_weight(distance_km: float, age_minutes: float) -> float:
+         return 0.0
+     return round(
+         math.exp(-distance_km / DISTANCE_SCALE_KM) * math.exp(-age_hours / AGE_SCALE_HOURS),
+-        4,
++        6,
+     )
+ 
+ 
++def _age_text(age_minutes: float) -> str:
++    if age_minutes < 90:
++        return f"{round(age_minutes)} min ago"
++    return f"{age_minutes / 60.0:.1f} hours ago"
++
++
+ def evaluate_trust(
+     distance_km: Optional[float],
+     age_minutes: Optional[float],
++    searched_km: Optional[float] = None,
+ ) -> Dict[str, object]:
+     """Return trust tier ('High', 'Medium', 'Low', 'Model Only'), weight, and reason."""
+     if distance_km is None or age_minutes is None:
++        where = f"within {searched_km:g} km" if searched_km else "nearby"
+         return {
+             "trust": "Model Only",
+             "weight": 0.0,
+-            "reason": "No active monitoring station within 20 km; using uncalibrated weather-air model.",
++            "reason": f"No reporting PM2.5 monitoring station found {where}; showing the uncalibrated weather-air model estimate.",
+         }
+ 
+     weight = station_trust_weight(distance_km, age_minutes)
+-    age_hours = age_minutes / 60.0
+ 
+     if distance_km <= 3.0 and age_minutes <= 60:
+         return {
+@@ -47,13 +61,23 @@ def evaluate_trust(
+         return {
+             "trust": "Medium",
+             "weight": weight,
+-            "reason": f"Station {distance_km:.1f} km away, reported {age_hours:.1f} hours ago.",
++            "reason": f"Station {distance_km:.1f} km away, reported {age_minutes / 60.0:.1f} hours ago.",
++        }
++    if distance_km > NEAR_RADIUS_KM:
++        return {
++            "trust": "Low",
++            "weight": weight,
++            "reason": (
++                f"Distant reference: nearest reporting station is {distance_km:.0f} km away "
++                f"(reported {_age_text(age_minutes)}). Shown so you can see regional air quality; "
++                "too far to correct the forecast reliably."
++            ),
+         }
+     return {
+         "trust": "Low",
+         "weight": weight,
+         "reason": (
+             f"Rough estimate: station is {distance_km:.1f} km away and "
+-            f"reported {age_hours:.1f} hours ago."
++            f"reported {age_minutes / 60.0:.1f} hours ago."
+         ),
+     }
+diff --git a/tests/conftest.py b/tests/conftest.py
+new file mode 100644
+index 0000000..ece8e0c
+--- /dev/null
++++ b/tests/conftest.py
+@@ -0,0 +1,4 @@
++import sys
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+diff --git a/tests/test_station_lookup.py b/tests/test_station_lookup.py
+new file mode 100644
+index 0000000..2db04db
+--- /dev/null
++++ b/tests/test_station_lookup.py
+@@ -0,0 +1,304 @@
++"""Offline tests for the planner's station lookup (no AWS, no network)."""
++import io
++import json
++import urllib.error
++from datetime import datetime, timedelta, timezone
++
++import pytest
++
++from lambda_fetcher import clients
++from lambda_planner import handler
++from shared import station_trust_weight
++
++UTC = timezone.utc
++NOW = datetime(2026, 12, 22, 8, 30, tzinfo=UTC)  # 14:00 IST
++PUNE = (18.5199, 73.8522)
++GROUND = {"ground_id": "g1", "ground_name": "Shivaji Stadium", "lat": 18.5204, "lon": 73.8567}
++
++
++class FixedDT(datetime):
++    @classmethod
++    def now(cls, tz=None):
++        return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
++
++
++class FakeTable:
++    def __init__(self, name, db):
++        self.name, self.db = name, db
++
++    def query(self, KeyConditionExpression=None, ExpressionAttributeValues=None,
++              ScanIndexForward=True, Limit=None, ExclusiveStartKey=None):
++        v, rows = ExpressionAttributeValues, self.db.setdefault(self.name, [])
++        if self.name == "ClearAirStations":
++            items = [r for r in rows if r["geo_bucket"] == v[":bucket"]]
++        elif self.name == "ClearAirStationReadings":
++            items = sorted((r for r in rows if r["station_id"] == v[":sid"]),
++                           key=lambda r: r["reported_at"], reverse=not ScanIndexForward is False)
++            items = items[:Limit] if Limit else items
++        else:
++            items = []
++        return {"Items": items}
++
++    def put_item(self, Item):
++        self.db.setdefault(self.name, []).append(Item)
++
++    def update_item(self, **kwargs):
++        return {}
++
++
++def iso(dt):
++    return dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
++
++
++def location(loc_id, lat, lon, last=None, unit="µg/m³", param="pm25"):
++    loc = {"id": loc_id, "name": f"Station {loc_id}", "coordinates": {"latitude": lat, "longitude": lon},
++           "sensors": [{"id": loc_id * 10, "parameter": {"name": param, "units": unit}}]}
++    if last is not None:
++        loc["datetimeLast"] = {"utc": iso(last)}
++    return loc
++
++
++def latest(loc_id, value, when):
++    return [{"sensorsId": loc_id * 10, "value": value, "datetime": {"utc": iso(when)}}]
++
++
++@pytest.fixture(autouse=True)
++def env(monkeypatch):
++    db = {}
++    monkeypatch.setattr(handler, "datetime", FixedDT)
++    monkeypatch.setattr(handler, "_table", lambda env_name, default: FakeTable(default, db))
++    monkeypatch.setenv("OPENAQ_API_KEY", "test-key")
++    handler._DISCOVERY_CACHE.clear()
++    handler._FORECAST_CACHE.clear()
++    handler._THREAD_LOCAL.__dict__.clear()
++    rows = []
++    t = datetime(2026, 12, 21, 0, tzinfo=UTC)
++    while t < datetime(2026, 12, 26, tzinfo=UTC):
++        rows.append({"forecast_hour": iso(t), "model_pm25": 40.0, "model_pm10": 60.0,
++                     "temp_c": 25.0, "wind_kmh": 6.0, "humidity_pct": 50.0})
++        t += timedelta(hours=1)
++    monkeypatch.setattr(clients, "fetch_openmeteo_hourly", lambda lat, lon, days=3, **kw: rows)
++    monkeypatch.setattr(clients, "fetch_openmeteo_hourly", lambda lat, lon, forecast_days=3: rows)
++    return db
++
++
++def run(grounds=None, **overrides):
++    body = {"college_name": "COEP Pune", "college_lat": PUNE[0], "college_lon": PUNE[1],
++            "grounds": grounds if grounds is not None else [GROUND], "max_travel_km": 10}
++    body.update(overrides)
++    resp = handler.lambda_handler({"body": json.dumps(body), "headers": {"origin": "http://localhost:5173"},
++                                   "requestContext": {"http": {"method": "POST", "sourceIp": "1.2.3.4"}}}, None)
++    return resp["statusCode"], json.loads(resp["body"])
++
++
++def install_openaq(monkeypatch, stations):
++    """stations: list of (id, lat, lon, value, age_minutes, unit). Honours bbox like the real API."""
++    calls = {"locations": 0, "latest": 0}
++
++    def fake_locations(bbox, api_key, **kw):
++        calls["locations"] += 1
++        min_lon, min_lat, max_lon, max_lat = bbox
++        return [location(i, la, lo, last=NOW - timedelta(minutes=age), unit=unit)
++                for i, la, lo, _v, age, unit in stations if min_lat <= la <= max_lat and min_lon <= lo <= max_lon]
++
++    def fake_latest(loc_id, api_key, **kw):
++        calls["latest"] += 1
++        for i, _la, _lo, value, age, _unit in stations:
++            if i == loc_id:
++                return latest(i, value, NOW - timedelta(minutes=age))
++        return []
++
++    monkeypatch.setattr(clients, "fetch_openaq_locations_bbox", fake_locations)
++    monkeypatch.setattr(clients, "fetch_openaq_latest", fake_latest)
++    return calls
++
++
++def test_widens_search_until_a_station_is_found(monkeypatch):
++    # The only reporting station is ~50 km north of the ground: the old 20 km rule saw nothing.
++    calls = install_openaq(monkeypatch, [(11, GROUND["lat"] + 0.46, GROUND["lon"], 88.0, 20, "µg/m³")])
++    status, out = run()
++    ground = out["grounds"][0]
++    assert status == 200
++    assert ground["station"]["pm25"] == 88.0
++    assert 50 < ground["station"]["distance_km"] < 55
++    assert ground["station"]["distant"] is True
++    assert ground["trust"] == "Low"
++    assert "Distant reference" in ground["trust_reason"]
++    assert ground["station_lookup"]["searched_km"] == 100
++    assert ground["station"]["pm25"] != ground["model_estimate"]["pm25"]
++    assert ground["hourly_forecast"], "forecast must still be produced"
++    assert calls["locations"] == 3  # 25, 50 then 100 km
++
++
++def test_distant_station_barely_moves_the_forecast(monkeypatch):
++    install_openaq(monkeypatch, [(11, GROUND["lat"] + 0.46, GROUND["lon"], 200.0, 20, "µg/m³")])
++    _, out = run()
++    hour = out["grounds"][0]["hourly_forecast"][0]
++    assert abs(hour["corrected_pm25"] - hour["model_pm25"]) < 1.0
++
++
++def test_nearby_station_is_trusted_and_used(monkeypatch):
++    install_openaq(monkeypatch, [(12, GROUND["lat"] + 0.01, GROUND["lon"], 66.0, 10, "µg/m³")])
++    _, out = run()
++    ground = out["grounds"][0]
++    assert ground["trust"] == "High"
++    assert ground["station"]["distant"] is False
++    assert ground["station_lookup"]["searched_km"] == 25
++
++
++def test_greek_mu_units_are_accepted(monkeypatch):
++    install_openaq(monkeypatch, [(13, GROUND["lat"] + 0.01, GROUND["lon"], 70.0, 10, "μg/m³")])
++    _, out = run()
++    assert out["grounds"][0]["station"]["pm25"] == 70.0
++
++
++def test_missing_api_key_is_explained(monkeypatch):
++    monkeypatch.delenv("OPENAQ_API_KEY")
++    _, out = run()
++    ground = out["grounds"][0]
++    assert ground["trust"] == "Model Only"
++    assert ground["station_lookup"]["status"] == "no_api_key"
++    assert "OPENAQ_API_KEY" in ground["trust_reason"]
++    assert ground["model_estimate"]["pm25"] == 40.0  # the user still sees a PM2.5 number
++
++
++def test_rate_limit_is_explained_and_not_retried_every_request(monkeypatch):
++    calls = {"n": 0}
++
++    def boom(*a, **kw):
++        calls["n"] += 1
++        raise urllib.error.HTTPError("u", 429, "Too Many", {}, io.BytesIO(b""))
++
++    monkeypatch.setattr(clients, "fetch_openaq_locations_bbox", boom)
++    _, out = run()
++    assert out["grounds"][0]["station_lookup"]["status"] == "rate_limited"
++    assert "rate-limiting" in out["grounds"][0]["trust_reason"]
++    run()
++    assert calls["n"] == 1  # second request is served from the short error cache
++
++
++def test_nothing_within_500km_says_so(monkeypatch):
++    install_openaq(monkeypatch, [])
++    _, out = run()
++    ground = out["grounds"][0]
++    assert ground["station_lookup"]["status"] == "none_found"
++    assert ground["station_lookup"]["searched_km"] == 500
++    assert "within 500 km" in ground["trust_reason"]
++    assert ground["model_estimate"] is not None
++
++
++def test_stale_only_stations_are_shown_but_marked_stale(monkeypatch):
++    install_openaq(monkeypatch, [(14, GROUND["lat"] + 0.05, GROUND["lon"], 90.0, 60 * 30, "µg/m³")])
++    _, out = run()
++    ground = out["grounds"][0]
++    assert ground["station"]["stale"] is True
++    assert ground["trust"] == "Model Only"
++    assert "stale" in ground["trust_reason"]
++    assert ground["trust_weight"] == 0
++
++
++def test_grounds_of_one_college_share_one_lookup(monkeypatch):
++    calls = install_openaq(monkeypatch, [(15, GROUND["lat"] + 0.02, GROUND["lon"], 60.0, 5, "µg/m³")])
++    grounds = [dict(GROUND, ground_id=f"g{i}", ground_name=f"G{i}", lat=GROUND["lat"] + i * 0.003) for i in range(4)]
++    _, out = run(grounds)
++    assert all(g["station"] and g["station"]["pm25"] == 60.0 for g in out["grounds"])
++    assert calls["locations"] == 1 and calls["latest"] == 1
++
++
++def test_cached_fresh_db_station_needs_no_live_call(monkeypatch, env):
++    calls = install_openaq(monkeypatch, [])
++    bucket = handler.geo_bucket(GROUND["lat"], GROUND["lon"])
++    env["ClearAirStations"] = [{"geo_bucket": bucket, "station_id": "77", "station_name": "Cached",
++                                "lat": GROUND["lat"] + 0.01, "lon": GROUND["lon"]}]
++    env["ClearAirStationReadings"] = [{"station_id": "77", "reported_at": iso(NOW - timedelta(minutes=15)),
++                                       "lat": GROUND["lat"] + 0.01, "lon": GROUND["lon"], "pm25": 55.0}]
++    _, out = run()
++    assert out["grounds"][0]["station"]["station_name"] == "Cached"
++    assert calls["locations"] == 0
++
++
++def test_one_failing_ground_does_not_break_the_response(monkeypatch):
++    install_openaq(monkeypatch, [])
++    real = handler._plan_ground
++
++    def flaky(ground, *a, **kw):
++        if ground["ground_id"] == "bad":
++            raise RuntimeError("boom")
++        return real(ground, *a, **kw)
++
++    monkeypatch.setattr(handler, "_plan_ground", flaky)
++    status, out = run([GROUND, dict(GROUND, ground_id="bad", ground_name="Bad")])
++    assert status == 200
++    assert {g["ground_id"] for g in out["grounds"]} == {"g1", "bad"}
++    assert next(g for g in out["grounds"] if g["ground_id"] == "bad")["forecast_status"] == "unavailable"
++
++
++def test_window_that_has_passed_rolls_to_tomorrow(monkeypatch):
++    install_openaq(monkeypatch, [])
++    # now is 14:00 IST; a 09:00-12:00 window is over, no date given -> tomorrow
++    status, out = run(window_start_hour=9, window_end_hour=12)
++    assert status == 200
++    assert out["practice_date"] == "2026-12-23"
++    assert any("tomorrow" in w for w in out["warnings"])
++
++
++def test_explicit_past_window_is_still_rejected(monkeypatch):
++    install_openaq(monkeypatch, [])
++    status, out = run(window_start_hour=9, window_end_hour=12, practice_date="2026-12-22")
++    assert status == 400 and "already passed" in out["error"]
++
++
++def test_all_grounds_too_far_gives_a_warning(monkeypatch):
++    install_openaq(monkeypatch, [])
++    _, out = run(max_travel_km=0.1)
++    assert out["best_pick"] is None
++    assert any("travel limit" in w for w in out["warnings"])
++
++
++def test_rate_limit_table_outage_does_not_block_users(monkeypatch):
++    install_openaq(monkeypatch, [])
++
++    def down(*a, **kw):
++        raise RuntimeError("dynamodb unavailable")
++
++    monkeypatch.setattr(handler, "_bump_counter", down)
++    status, _ = run()
++    assert status == 200
++
++
++def test_bad_input_gives_clear_errors():
++    assert run(college_lat="abc")[1]["error"].startswith("The college location")
++    assert "inside India" in run(college_lat=51.5, college_lon=-0.12)[1]["error"]
++
++
++def test_very_far_station_is_active_not_stale(monkeypatch):
++    # ~111 km away the trust weight rounds to 0, but the reading is fresh: it must be shown as a
++    # live (distant) reading, not mislabelled "stale".
++    install_openaq(monkeypatch, [(16, GROUND["lat"] + 1.0, GROUND["lon"], 120.0, 15, "µg/m³")])
++    _, out = run()
++    ground = out["grounds"][0]
++    assert ground["station"]["pm25"] == 120.0
++    assert not ground["station"].get("stale")
++    assert ground["station"]["distant"] is True
++    assert ground["trust"] == "Low"
++    assert ground["station_lookup"]["searched_km"] == 250
++
++
++def test_trust_weight_basics():
++    assert station_trust_weight(70, 10) > 0
++    assert station_trust_weight(501, 10) == 0
++    assert station_trust_weight(5, 13 * 60) == 0
++
++
++def test_fetcher_orders_stations_nearest_first_and_skips_non_pm25(monkeypatch):
++    from lambda_fetcher import handler as fetcher
++    seen = []
++    locs = [location(1, 22.30, 70.80), location(2, 22.60, 70.80),
++            dict(location(3, 22.295, 70.80), sensors=[{"id": 30, "parameter": {"name": "no2", "units": "ppb"}}])]
++    monkeypatch.setattr(fetcher, "fetch_openaq_locations", lambda *a, **kw: locs)
++    monkeypatch.setattr(fetcher, "fetch_openaq_latest", lambda lid, key: seen.append(lid) or latest(lid, 50.0, datetime.now(UTC)))
++    errors = []
++    recs = fetcher._collect_station_readings([{"lat": 22.294, "lon": 70.80, "ground_id": "x"}], "k",
++                                             "2026-12-22T08:30:00Z", errors, __import__("time").monotonic() + 30)
++    assert seen == [1]  # station 2 is beyond 25 km, station 3 has no PM2.5 sensor
++    assert [r["station_id"] for r in recs] == ["1"]
