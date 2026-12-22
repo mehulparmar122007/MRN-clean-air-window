@@ -124,13 +124,16 @@ function sanitizeApiResponse(raw) {
       trust: g.trust || "Model Only",
       trust_reason: g.trust_reason || "",
       station: g.station && typeof g.station === "object" ? g.station : null,
+      station_lookup: g.station_lookup && typeof g.station_lookup === "object" ? g.station_lookup : null,
+      model_estimate: g.model_estimate && typeof g.model_estimate === "object" ? g.model_estimate : null,
       hourly_forecast: Array.isArray(g.hourly_forecast) ? g.hourly_forecast : [],
     }));
   const best =
     raw.best_pick && typeof raw.best_pick === "object" && raw.best_pick.ground_name
       ? raw.best_pick
       : null;
-  return { ...raw, grounds, best_pick: best };
+  const warnings = Array.isArray(raw.warnings) ? raw.warnings.filter((w) => typeof w === "string") : [];
+  return { ...raw, grounds, best_pick: best, warnings };
 }
 
 function age(iso) {
@@ -145,6 +148,25 @@ function age(iso) {
   const days = Math.floor(m / (24 * 60));
   const remH = Math.floor((m % (24 * 60)) / 60);
   return `${days}d ${remH}h ago (Stale)`;
+}
+
+// "Current PM2.5": a real station value when we have one, otherwise the weather-model estimate
+// (clearly labelled), so the cell is never an unexplained dash.
+function currentPm25(g) {
+  if (g?.station?.pm25 != null) {
+    const note = g.station.stale ? "µg/m³ · stale" : g.station.distant ? "µg/m³ · distant station" : "µg/m³";
+    return { value: g.station.pm25, note, isModel: false };
+  }
+  if (g?.model_estimate?.pm25 != null) {
+    return { value: g.model_estimate.pm25, note: "µg/m³ · model estimate", isModel: true };
+  }
+  return { value: "—", note: "", isModel: false };
+}
+
+function stationDistanceText(g) {
+  if (g?.station) return `${g.station.distance_km} km${g.station.distant ? " (distant)" : ""}`;
+  const km = g?.station_lookup?.searched_km;
+  return km ? `None within ${km} km` : "—";
 }
 
 const aqiColor = (aqi) => {
@@ -1195,12 +1217,12 @@ export default function App() {
       );
     }
 
-    // H5: Abort previous request, enforce 15s timeout, and guard with monotonic request ID
+    // H5: Abort previous request, enforce 30s timeout (live station search can take a few seconds), and guard with monotonic request ID
     cancelInFlight();
     const reqId = requestIdRef.current;
     const controller = new AbortController();
     abortRef.current = controller;
-    const timeoutId = setTimeout(() => controller.abort(), 15000);
+    const timeoutId = setTimeout(() => controller.abort(), 30000);
 
     setLoading(true);
     try {
@@ -1236,13 +1258,14 @@ export default function App() {
         }
         throw new Error(json?.error || `Request error (${res.status})`);
       }
-      setData(sanitizeApiResponse(json));
-      setMessage("");
+      const clean = sanitizeApiResponse(json);
+      setData(clean);
+      setMessage(clean.warnings.join(" "));
     } catch (err) {
       if (reqId !== requestIdRef.current) return;
       const reason =
         err.name === "AbortError"
-          ? "Request timed out after 15 seconds. Showing previous results if available."
+          ? "The request took longer than 30 seconds (the air-quality service may be slow). Please try again."
           : err.message;
       setMessage(
         auto
@@ -1441,7 +1464,7 @@ export default function App() {
                       Travel: <strong>{winnerGround.college_distance_km} km</strong>
                     </span>
                     <span>
-                      Station: <strong>{winnerGround.station?.distance_km ?? "—"} km away</strong>
+                      Station: <strong>{winnerGround.station ? `${winnerGround.station.distance_km} km away` : "none found"}</strong>
                     </span>
                     <span>
                       Trust: <strong>{winnerGround.trust}</strong>
@@ -1460,7 +1483,7 @@ export default function App() {
                       Travel: <strong>{runnerUpGround.college_distance_km} km</strong>
                     </span>
                     <span>
-                      Station: <strong>{runnerUpGround.station?.distance_km ?? "—"} km away</strong>
+                      Station: <strong>{runnerUpGround.station ? `${runnerUpGround.station.distance_km} km away` : "none found"}</strong>
                     </span>
                     <span>
                       Trust: <strong>{runnerUpGround.trust}</strong>
@@ -1483,15 +1506,23 @@ export default function App() {
             <span className="kpi-sub">{best.aqi_category}</span>
           </div>
           <div className="kpi-tile">
-            <span className="kpi-label">Station PM2.5</span>
+            <span className="kpi-label">{winnerGround.station ? "Station PM2.5" : "PM2.5 (model)"}</span>
             <span className="kpi-value">
-              {winnerGround.station?.pm25 ?? "—"} <small style={{ fontSize: "0.75rem" }}>µg/m³</small>
+              {currentPm25(winnerGround).value} <small style={{ fontSize: "0.75rem" }}>µg/m³</small>
             </span>
-            <span className="kpi-sub">{winnerGround.station?.distance_km ?? "—"} km from ground</span>
+            <span className="kpi-sub">
+              {winnerGround.station
+                ? `${winnerGround.station.distance_km} km from ground`
+                : "no station reporting nearby"}
+            </span>
           </div>
           <div className="kpi-tile">
             <span className="kpi-label">Station Freshness</span>
-            <span className="kpi-value">{age(winnerGround.station?.reported_at || winnerGround.station?.last_reported)}</span>
+            <span className="kpi-value">
+              {winnerGround.station
+                ? age(winnerGround.station.reported_at || winnerGround.station.last_reported)
+                : "Model only"}
+            </span>
             <span className="kpi-sub">{winnerGround.trust} trust reading</span>
           </div>
           <div className="kpi-tile">
@@ -1900,7 +1931,7 @@ export default function App() {
                   .filter((g) => g.trust === "Low")
                   .map((g) => g.ground_name)
                   .join(", ")}
-                ) are relying on a distant or outdated monitoring station. Treat
+                ) are relying on a distant monitoring station (we widen the search until one reports) or an outdated one. Treat
                 those AQI numbers as rough estimates—consider choosing a
                 High-trust ground or shortening high-intensity drills if smog
                 looks heavy.
@@ -1918,7 +1949,7 @@ export default function App() {
                     <div>
                       <div className="bento-ground-title">{g.ground_name}</div>
                       <div className="bento-ground-sub">
-                        {g.college_distance_km} km away · Station {g.station?.distance_km ?? "—"} km
+                        {g.college_distance_km} km away · Station {stationDistanceText(g)}
                       </div>
                     </div>
                     <Badge trust={g.trust} />
@@ -1977,24 +2008,29 @@ export default function App() {
                         )}
                       </td>
                       <td>
-                        <span className="cell-primary">
-                          {g.station?.pm25 ?? "—"}
-                        </span>
-                        {g.station?.pm25 != null && (
-                          <span className="cell-sub">µg/m³</span>
+                        <span className="cell-primary">{currentPm25(g).value}</span>
+                        {currentPm25(g).note && (
+                          <span className="cell-sub">{currentPm25(g).note}</span>
                         )}
                       </td>
                       <td>{g.college_distance_km} km</td>
+                      <td>{stationDistanceText(g)}</td>
                       <td>
-                        {g.station ? `${g.station.distance_km} km` : "—"}
-                      </td>
-                      <td>
-                        <span className="cell-primary">
-                          {age(g.station?.reported_at || g.station?.last_reported)}
-                        </span>
-                        <span className="cell-sub">
-                          {time(g.station?.reported_at || g.station?.last_reported)}
-                        </span>
+                        {g.station ? (
+                          <>
+                            <span className="cell-primary">
+                              {age(g.station.reported_at || g.station.last_reported)}
+                            </span>
+                            <span className="cell-sub">
+                              {time(g.station.reported_at || g.station.last_reported)}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <span className="cell-primary">No station reading</span>
+                            <span className="cell-sub">Using model estimate</span>
+                          </>
+                        )}
                       </td>
                       <td>
                         <Badge trust={g.trust} />
@@ -2119,4 +2155,4 @@ export default function App() {
       )}
     </main>
   );
-}
+}

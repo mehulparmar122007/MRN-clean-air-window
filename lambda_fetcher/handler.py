@@ -4,13 +4,14 @@ import json
 import os
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, TimeoutError, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
 try:
     from lambda_fetcher.clients import (
+        PM25_PARAMETER_ID,
         extract_station_pollutants,
         fetch_openaq_latest,
         fetch_openaq_locations,
@@ -23,6 +24,7 @@ try:
     )
 except ImportError:
     from clients import (
+        PM25_PARAMETER_ID,
         extract_station_pollutants,
         fetch_openaq_latest,
         fetch_openaq_locations,
@@ -34,7 +36,7 @@ except ImportError:
         save_station_and_reading,
     )
 
-from shared import compute_cpcb_aqi, forecast_cell_id, geo_bucket, haversine_km
+from shared import compute_cpcb_aqi, forecast_cell_id, geo_bucket, haversine_km, select_station_candidates
 
 CLUSTER_REUSE_KM = 10.0
 MAX_CENTERS_PER_RUN = 12
@@ -67,19 +69,22 @@ def _collect_station_readings(
         return []
 
     centers = _cluster_search_centers(grounds)[:MAX_CENTERS_PER_RUN]
+    now = datetime.now(timezone.utc)
+    # id -> candidate (nearest distance wins). PM2.5-capable stations only, nearest first, so the
+    # per-run cap never throws away the closest stations in favour of arbitrary far ones.
     unique_locations: Dict[int, Dict[str, Any]] = {}
     with ThreadPoolExecutor(max_workers=5) as pool:
         futs = {
-            pool.submit(fetch_openaq_locations, c["lat"], c["lon"], api_key, 25000): c
+            pool.submit(fetch_openaq_locations, c["lat"], c["lon"], api_key, 25000, parameters_id=PM25_PARAMETER_ID): c
             for c in centers
         }
         for fut in as_completed(futs):
             c = futs[fut]
             try:
-                for loc in fut.result():
-                    loc_id = loc.get("id")
-                    if loc_id is not None:
-                        unique_locations[int(loc_id)] = loc
+                for cand in select_station_candidates(fut.result(), c["lat"], c["lon"], 25.0, now):
+                    known = unique_locations.get(cand["id"])
+                    if known is None or cand["distance_km"] < known["distance_km"]:
+                        unique_locations[cand["id"]] = cand
             except Exception as exc:
                 errors.append(f"OpenAQ locations failed for ({c['lat']}, {c['lon']}): {exc}")
 
@@ -101,20 +106,26 @@ def _collect_station_readings(
         }
 
     records: List[Dict[str, Any]] = []
-    targets = list(unique_locations.items())[:MAX_STATIONS_PER_RUN]
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        futs = {pool.submit(_fetch_one, lid, meta): lid for lid, meta in targets}
-        for fut in as_completed(futs):
-            if time.monotonic() > deadline:
-                errors.append("Stopped station fetch early to stay inside Lambda timeout.")
-                break
-            lid = futs[fut]
-            try:
-                rec = fut.result()
-                if rec:
-                    records.append(rec)
-            except Exception as exc:
-                errors.append(f"OpenAQ latest failed for station {lid}: {exc}")
+    ranked = sorted(unique_locations.values(), key=lambda cand: cand["distance_km"])
+    targets = [cand for cand in ranked if cand["fresh"] is not False][:MAX_STATIONS_PER_RUN]
+    # Not a `with` block: leaving a `with` waits for every future, which would defeat the deadline.
+    pool = ThreadPoolExecutor(max_workers=6)
+    try:
+        futs = {pool.submit(_fetch_one, cand["id"], cand["location"]): cand["id"] for cand in targets}
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            for fut in as_completed(futs, timeout=remaining):
+                lid = futs[fut]
+                try:
+                    rec = fut.result()
+                    if rec:
+                        records.append(rec)
+                except Exception as exc:
+                    errors.append(f"OpenAQ latest failed for station {lid}: {exc}")
+        except TimeoutError:
+            errors.append("Stopped station fetch early to stay inside Lambda timeout.")
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     return records
 

@@ -6,7 +6,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 OPENAQ_BASE = "https://api.openaq.org/v3"
 OPENMETEO_WEATHER_URL = "https://api.open-meteo.com/v1/forecast"
@@ -15,27 +15,30 @@ OPENMETEO_AQ_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 DEFAULT_TIMEOUT_SEC = 8
 MAX_RETRIES = 3
 SUPPORTED_PARAMETERS = {"pm25", "pm10", "no2", "o3", "so2", "co"}
+PM25_PARAMETER_ID = 2  # OpenAQ parameter id for PM2.5
 
 
 def fetch_json(
     url: str,
     headers: Optional[Dict[str, str]] = None,
     timeout: int = DEFAULT_TIMEOUT_SEC,
+    retries: int = MAX_RETRIES,
 ) -> Dict[str, Any]:
     """GET JSON with timeout and exponential backoff on HTTP 429 / 5xx / network errors."""
+    retries = max(1, int(retries))
     req_headers = {"Accept": "application/json", "User-Agent": "clear-air-window/1.0"}
     if headers:
         req_headers.update(headers)
 
     last_exc: Optional[Exception] = None
-    for attempt in range(MAX_RETRIES):
+    for attempt in range(retries):
         req = urllib.request.Request(url, headers=req_headers, method="GET")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             last_exc = exc
-            if exc.code not in (429, 500, 502, 503, 504) or attempt == MAX_RETRIES - 1:
+            if exc.code not in (429, 500, 502, 503, 504) or attempt == retries - 1:
                 raise
             retry_after = exc.headers.get("Retry-After") if exc.headers else None
             if retry_after and retry_after.isdigit():
@@ -45,7 +48,7 @@ def fetch_json(
             time.sleep(delay)
         except (urllib.error.URLError, TimeoutError) as exc:
             last_exc = exc
-            if attempt == MAX_RETRIES - 1:
+            if attempt == retries - 1:
                 raise
             time.sleep((2 ** attempt) + random.uniform(0.1, 0.5))
 
@@ -57,24 +60,63 @@ def fetch_openaq_locations(
     lon: float,
     api_key: str,
     radius_m: int = 25000,
+    timeout: int = DEFAULT_TIMEOUT_SEC,
+    retries: int = MAX_RETRIES,
+    parameters_id: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """Fetch OpenAQ v3 locations within radius_m (<= 25000) of (lat, lon)."""
-    params = urllib.parse.urlencode(
-        {
-            "coordinates": f"{lat:.4f},{lon:.4f}",
-            "radius": min(int(radius_m), 25000),
-            "limit": 100,
-        }
-    )
+    query: Dict[str, Any] = {
+        "coordinates": f"{lat:.4f},{lon:.4f}",
+        "radius": min(int(radius_m), 25000),
+        "limit": 100,
+    }
+    if parameters_id:
+        query["parameters_id"] = parameters_id
+    params = urllib.parse.urlencode(query)
     url = f"{OPENAQ_BASE}/locations?{params}"
-    payload = fetch_json(url, headers={"X-API-Key": api_key})
+    payload = fetch_json(url, headers={"X-API-Key": api_key}, timeout=timeout, retries=retries)
     return payload.get("results", [])
 
 
-def fetch_openaq_latest(location_id: int, api_key: str) -> List[Dict[str, Any]]:
+def fetch_openaq_locations_bbox(
+    bbox: Tuple[float, float, float, float],
+    api_key: str,
+    parameters_id: Optional[int] = PM25_PARAMETER_ID,
+    limit: int = 1000,
+    timeout: int = DEFAULT_TIMEOUT_SEC,
+    retries: int = MAX_RETRIES,
+) -> List[Dict[str, Any]]:
+    """Fetch OpenAQ v3 locations inside bbox=(min_lon, min_lat, max_lon, max_lat).
+
+    Unlike `radius` (hard limit 25 km), a bounding box can cover hundreds of km, which lets us
+    widen the search when no station is nearby. Filtering to PM2.5 on the server stops
+    stations that only measure other gases from crowding out useful ones.
+    """
+    base = {"bbox": ",".join(f"{v:.4f}" for v in bbox), "limit": int(limit)}
+    attempts = [dict(base, parameters_id=parameters_id)] if parameters_id else []
+    attempts.append(base)  # fallback without the parameter filter if the API rejects it
+    last_exc: Optional[Exception] = None
+    for params in attempts:
+        url = f"{OPENAQ_BASE}/locations?{urllib.parse.urlencode(params)}"
+        try:
+            payload = fetch_json(url, headers={"X-API-Key": api_key}, timeout=timeout, retries=retries)
+            return payload.get("results", [])
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code not in (400, 422):
+                raise
+    raise last_exc if last_exc else RuntimeError("OpenAQ bbox search failed")
+
+
+def fetch_openaq_latest(
+    location_id: int,
+    api_key: str,
+    timeout: int = DEFAULT_TIMEOUT_SEC,
+    retries: int = MAX_RETRIES,
+) -> List[Dict[str, Any]]:
     """Fetch latest sensor readings for an OpenAQ location ID."""
     url = f"{OPENAQ_BASE}/locations/{int(location_id)}/latest"
-    payload = fetch_json(url, headers={"X-API-Key": api_key})
+    payload = fetch_json(url, headers={"X-API-Key": api_key}, timeout=timeout, retries=retries)
     return payload.get("results", [])
 
 
@@ -84,14 +126,17 @@ def _normalize_value_to_cpcb_units(
     units: str,
 ) -> Optional[float]:
     """Normalize OpenAQ sensor units to CPCB units (mg/m3 for CO, ug/m3 for others)."""
-    unit_clean = (units or "").strip().lower().replace("µ", "u")
+    # OpenAQ spells micro as U+00B5 (µ) but other feeds use U+03BC (μ); treat both as "u".
+    unit_clean = (
+        (units or "").strip().lower().replace("\u00b5", "u").replace("\u03bc", "u").replace("\u00b3", "3")
+    )
     if param_name == "co":
-        if unit_clean in ("mg/m3", "mg/m³"):
+        if unit_clean == "mg/m3":
             return value
-        if unit_clean in ("ug/m3", "ug/m³"):
+        if unit_clean == "ug/m3":
             return value / 1000.0
         return None
-    if unit_clean in ("ug/m3", "ug/m³", ""):
+    if unit_clean in ("ug/m3", ""):
         return value
     return None
 

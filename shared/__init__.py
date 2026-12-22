@@ -8,7 +8,10 @@ from .forecast import (
     score_practice_window,
 )
 from .geo import forecast_cell_id, geo_bucket, haversine_km, neighbor_geo_buckets
-from .trust import evaluate_trust, station_trust_weight
+from .stations import bbox_for_radius, select_station_candidates
+from .trust import (
+    MAX_AGE_HOURS, MAX_DISTANCE_KM, NEAR_RADIUS_KM, evaluate_trust, station_trust_weight,
+)
 
 __all__ = [
     "compute_cpcb_aqi",
@@ -25,4 +28,9 @@ __all__ = [
     "neighbor_geo_buckets",
     "evaluate_trust",
     "station_trust_weight",
+    "bbox_for_radius",
+    "select_station_candidates",
+    "MAX_AGE_HOURS",
+    "MAX_DISTANCE_KM",
+    "NEAR_RADIUS_KM",
 ]
